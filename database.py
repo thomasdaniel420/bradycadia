@@ -1,0 +1,3040 @@
+"""
+Database models and operations for the media catalog bot.
+Uses SQLite with aiosqlite for async operations.
+"""
+import aiosqlite
+from datetime import datetime, timedelta
+from typing import Optional, List, Dict, Any, Tuple
+from collections import defaultdict
+import logging
+import asyncio
+import uuid
+import re
+
+from configs.config import Config
+from utils.categories import EXCLUDED_FROM_ALL_PRODUCTS
+
+logger = logging.getLogger(__name__)
+
+# Pre-computed SQL placeholder string for EXCLUDED_FROM_ALL_PRODUCTS.
+# Only '?' characters are interpolated into SQL — never user data.
+_EXCLUDED_PLACEHOLDERS = ','.join('?' * len(EXCLUDED_FROM_ALL_PRODUCTS))
+
+# Default values (empty — operators set these via /setcontact and /setlink)
+DEFAULT_ORDER_CONTACT = ''
+DEFAULT_ORDER_LINK = ''
+
+# In-memory caches for frequently accessed data
+_user_language_cache: Dict[int, Tuple[str, datetime]] = {}
+_order_contact_cache: Optional[Tuple[str, datetime]] = None
+_order_link_cache: Optional[Tuple[str, datetime]] = None
+_cache_lock = asyncio.Lock()
+CACHE_TTL_SECONDS = 300  # 5 minutes
+
+
+class Database:
+    """Database manager for product catalog."""
+    
+    def __init__(self, db_path: str = None):
+        self.db_path = db_path or Config.DB_PATH
+    
+    async def _get_optimized_connection(self):
+        """
+        Internal helper to create an optimized database connection.
+        Applies busy_timeout and cache_size pragmas for better concurrent performance.
+
+        Returns a connection object that should be used with async with.
+        """
+        conn = await aiosqlite.connect(self.db_path)
+        # Set busy timeout to 30 seconds to handle concurrent access gracefully
+        await conn.execute("PRAGMA busy_timeout = 30000")
+        # Increase cache size for better performance (10MB)
+        await conn.execute("PRAGMA cache_size = -10000")
+        return conn
+
+    def get_connection(self):
+        """
+        Return an async context manager that yields an optimized database connection.
+        Wraps _get_optimized_connection() for backward-compatible public access.
+
+        Usage::
+
+            async with db.get_connection() as conn:
+                async with conn.execute("SELECT ...") as cursor:
+                    ...
+        """
+        return self._OptimizedConnectionContext(self)
+
+    class _OptimizedConnectionContext:
+        """Async context manager returned by get_connection()."""
+
+        def __init__(self, db: "Database"):
+            self._db = db
+            self._conn = None
+
+        async def __aenter__(self):
+            self._conn = await self._db._get_optimized_connection()
+            return self._conn
+
+        async def __aexit__(self, exc_type, exc_val, exc_tb):
+            if self._conn is not None:
+                await self._conn.close()
+            return False
+
+    async def checkpoint_wal(self) -> None:
+        """
+        Checkpoint the WAL file to prevent it from growing indefinitely.
+        Should be called periodically (e.g., after processing large batches).
+        Uses TRUNCATE mode to reset the WAL file after checkpointing.
+        """
+        try:
+            async with aiosqlite.connect(self.db_path) as db:
+                await db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                logger.debug("WAL checkpoint completed successfully")
+        except Exception as e:
+            logger.warning(f"Failed to checkpoint WAL: {e}")
+    
+    @staticmethod
+    def normalize_bot_username(bot_username: Optional[str]) -> Optional[str]:
+        """Normalize bot username to lowercase for consistent database lookups."""
+        return bot_username.lower() if bot_username else None
+    
+    async def init_db(self):
+        """Initialize database with schema and apply performance optimizations."""
+        async with aiosqlite.connect(self.db_path) as db:
+            # Enable WAL mode for better concurrent read/write performance
+            await db.execute("PRAGMA journal_mode=WAL")
+            logger.info("Enabled WAL mode for database")
+
+            # Set busy timeout to prevent immediate SQLITE_BUSY errors under concurrent load
+            await db.execute("PRAGMA busy_timeout = 30000")
+
+            # Performance optimizations
+            await db.execute("PRAGMA cache_size = -10000")  # 10MB cache
+            await db.execute("PRAGMA synchronous = NORMAL")  # Faster writes, still safe with WAL
+            await db.execute("PRAGMA temp_store = MEMORY")  # Keep temp tables in memory
+
+            logger.info("Applied SQLite performance optimizations (busy_timeout=30s, cache_size=10MB, synchronous=NORMAL)")
+            
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS products (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    file_id TEXT NOT NULL,
+                    file_type TEXT NOT NULL,
+                    caption TEXT,
+                    message_id INTEGER NOT NULL,
+                    chat_id INTEGER NOT NULL,
+                    media_group_id TEXT,
+                    additional_file_ids TEXT,
+                    additional_message_ids TEXT,
+                    category TEXT,
+                    subcategory TEXT,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE(message_id, chat_id)
+                )
+            """)
+
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS pagination_state (
+                    user_id INTEGER NOT NULL,
+                    state_type TEXT NOT NULL,
+                    query TEXT,
+                    page INTEGER NOT NULL,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (user_id, state_type, query)
+                )
+            """)
+            
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS user_last_search (
+                    user_id INTEGER PRIMARY KEY,
+                    query TEXT NOT NULL,
+                    page INTEGER NOT NULL,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS ignored_messages (
+                    message_id INTEGER NOT NULL,
+                    chat_id INTEGER NOT NULL,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (message_id, chat_id)
+                )
+            """)
+            
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS media_groups (
+                    media_group_id TEXT PRIMARY KEY,
+                    chat_id INTEGER NOT NULL,
+                    product_id INTEGER,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE CASCADE
+                )
+            """)
+            
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS pending_categorization (
+                    product_id INTEGER PRIMARY KEY,
+                    notified_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE CASCADE
+                )
+            """)
+            
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS bot_users (
+                    user_id INTEGER PRIMARY KEY,
+                    username TEXT,
+                    first_name TEXT,
+                    last_name TEXT,
+                    first_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    last_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    interaction_count INTEGER DEFAULT 1,
+                    notifications_enabled INTEGER DEFAULT 1,
+                    is_blocked INTEGER DEFAULT 0,
+                    is_subscribed INTEGER DEFAULT 1,
+                    language TEXT DEFAULT 'en'
+                )
+            """)
+            
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS notification_queue (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    product_id INTEGER NOT NULL,
+                    sent_at TIMESTAMP,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE CASCADE
+                )
+            """)
+            
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS custom_message_queue (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    message_text TEXT NOT NULL,
+                    sent_at TIMESTAMP,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS translation_cache (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source_text TEXT NOT NULL,
+                    source_lang TEXT NOT NULL DEFAULT 'en',
+                    target_lang TEXT NOT NULL,
+                    translated_text TEXT NOT NULL,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    used_count INTEGER DEFAULT 1,
+                    last_used TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE(source_text, source_lang, target_lang)
+                )
+            """)
+            
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS bot_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS bot_file_id_cache (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source_chat_id INTEGER NOT NULL,
+                    source_message_id INTEGER NOT NULL,
+                    file_index INTEGER DEFAULT 0,
+                    file_type TEXT NOT NULL,
+                    bot_username TEXT NOT NULL,
+                    file_id TEXT NOT NULL,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    last_used TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    use_count INTEGER DEFAULT 1,
+                    UNIQUE(source_chat_id, source_message_id, file_index, bot_username)
+                )
+            """)
+
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS bot_instances (
+                    bot_username TEXT PRIMARY KEY,
+                    bot_id INTEGER NOT NULL,
+                    token_hash TEXT NOT NULL,
+                    first_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    last_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS inline_queries (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    query TEXT NOT NULL DEFAULT '',
+                    bot_username TEXT NOT NULL DEFAULT '',
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS inline_chosen_results (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    result_id TEXT NOT NULL,
+                    query TEXT NOT NULL DEFAULT '',
+                    bot_username TEXT NOT NULL DEFAULT '',
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS broadcast_chats (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    bot_username TEXT NOT NULL,
+                    chat_id INTEGER NOT NULL,
+                    chat_type TEXT NOT NULL,
+                    title TEXT,
+                    enabled INTEGER NOT NULL DEFAULT 0,
+                    added_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    added_by_user_id INTEGER,
+                    UNIQUE(bot_username, chat_id)
+                )
+            """)
+
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS user_ips (
+                    user_id INTEGER NOT NULL,
+                    ip_address TEXT NOT NULL,
+                    first_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    last_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (user_id, ip_address)
+                )
+            """)
+
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS blocked_ips (
+                    ip_address TEXT PRIMARY KEY,
+                    blocked_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    reason TEXT
+                )
+            """)
+
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS canonical_media (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    product_id TEXT NOT NULL,
+                    media_type TEXT NOT NULL,
+                    file_unique_id TEXT NOT NULL UNIQUE,
+                    origin_chat_id INTEGER,
+                    origin_message_id INTEGER,
+                    original_file_id TEXT,
+                    mime_type TEXT,
+                    file_size INTEGER,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS bot_media_file_ids (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    bot_identifier TEXT NOT NULL,
+                    file_unique_id TEXT NOT NULL,
+                    resolved_file_id TEXT NOT NULL,
+                    last_verified_at TIMESTAMP,
+                    is_valid INTEGER DEFAULT 1,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE(bot_identifier, file_unique_id)
+                )
+            """)
+
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS blocked_entities (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    telegram_user_id INTEGER,
+                    username TEXT,
+                    first_name TEXT,
+                    last_name TEXT,
+                    phone TEXT,
+                    ip_address TEXT,
+                    device_fingerprint TEXT,
+                    reason TEXT,
+                    blocked_by_admin INTEGER,
+                    blocked_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    is_permanent INTEGER DEFAULT 1
+                )
+            """)
+
+            # Set default order contact if not exists
+            await db.execute("""
+                INSERT OR IGNORE INTO bot_settings (key, value)
+                VALUES ('order_contact', ?)
+            """, (DEFAULT_ORDER_CONTACT,))
+            
+            # Add columns if they don't exist (for existing databases)
+            # Schema migrations defined as (table, column, definition, log_on_add)
+            migrations = [
+                ("products", "media_group_id", "TEXT", False),
+                ("products", "additional_file_ids", "TEXT", False),
+                ("products", "category", "TEXT", False),
+                ("products", "subcategory", "TEXT", False),
+                ("products", "bot_username", "TEXT", False),
+                ("products", "additional_message_ids", "TEXT", True),
+                ("products", "compressed_file_id", "TEXT", True),
+                ("bot_users", "notifications_enabled", "INTEGER DEFAULT 1", False),
+                ("bot_users", "bot_username", "TEXT", False),
+                ("bot_users", "is_blocked", "INTEGER DEFAULT 0", False),
+                ("bot_users", "language", "TEXT DEFAULT 'en'", True),
+                ("bot_users", "is_subscribed", "INTEGER DEFAULT 1", True),
+                ("notification_queue", "claimed_at", "TIMESTAMP", True),
+                ("notification_queue", "claim_token", "TEXT", True),
+                ("notification_queue", "claimed_by", "TEXT", True),
+                ("inline_queries", "latency_ms", "INTEGER", True),
+                ("inline_queries", "results_count", "INTEGER", True),
+                ("inline_queries", "is_empty_query", "INTEGER DEFAULT 0", True),
+                ("inline_queries", "query_length", "INTEGER", True),
+            ]
+
+            for table, column, definition, log_on_add in migrations:
+                try:
+                    await db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+                    if log_on_add:
+                        logger.info(f"Added '{column}' column to {table} table")
+                except aiosqlite.OperationalError as e:
+                    if "duplicate column" in str(e).lower():
+                        if log_on_add:
+                            logger.debug(f"Column '{column}' already exists in {table} table")
+                    else:
+                        logger.warning(f"Could not add '{column}' column to {table}: {e}")
+
+            await self._init_product_search_index(db)
+            
+            # Migrate existing media groups to populate additional_message_ids
+            # For media groups created before this fix, infer message IDs from sequential ordering
+            logger.info("Checking for media groups needing message ID migration...")
+            await self._migrate_existing_media_groups(db)
+            
+            # Check for products without bot_username
+            logger.info("Checking for products needing bot_username migration...")
+            await self._migrate_bot_username_for_existing_products(db)
+            
+            # Clean up duplicates before adding unique indexes
+            logger.info("Removing duplicate notification queue entries...")
+            dedupe_success = await self._dedupe_notification_queue(db)
+            
+            # Create performance-critical indexes
+            logger.info("Creating database indexes...")
+            
+            # Products table indexes
+            await db.execute("CREATE INDEX IF NOT EXISTS idx_products_category ON products(category)")
+            await db.execute("CREATE INDEX IF NOT EXISTS idx_products_category_subcategory ON products(category, subcategory)")
+            await db.execute("CREATE INDEX IF NOT EXISTS idx_products_created_at ON products(created_at DESC)")
+            await db.execute("CREATE INDEX IF NOT EXISTS idx_products_media_group_id ON products(media_group_id)")
+            # Composite covering indexes for the most frequent sorted query patterns
+            await db.execute("CREATE INDEX IF NOT EXISTS idx_products_category_created ON products(category, created_at DESC)")
+            await db.execute("CREATE INDEX IF NOT EXISTS idx_products_cat_subcat_created ON products(category, subcategory, created_at DESC)")
+            
+            # Bot users indexes
+            await db.execute("CREATE INDEX IF NOT EXISTS idx_bot_users_notifications ON bot_users(notifications_enabled) WHERE notifications_enabled = 1")
+            await db.execute("CREATE INDEX IF NOT EXISTS idx_bot_users_last_seen ON bot_users(last_seen DESC)")
+            await db.execute("CREATE INDEX IF NOT EXISTS idx_bot_users_bot_username ON bot_users(bot_username)")
+            await db.execute("CREATE INDEX IF NOT EXISTS idx_bot_users_user_id_bot ON bot_users(user_id, bot_username)")
+            
+            # Notification queue indexes
+            await db.execute("CREATE INDEX IF NOT EXISTS idx_notification_queue_user_sent ON notification_queue(user_id, sent_at)")
+            await db.execute("CREATE INDEX IF NOT EXISTS idx_notification_queue_created ON notification_queue(created_at)")
+            await db.execute("CREATE INDEX IF NOT EXISTS idx_notification_queue_claimed ON notification_queue(claimed_at, sent_at)")
+            await db.execute("CREATE INDEX IF NOT EXISTS idx_notification_queue_claim_token ON notification_queue(claim_token)")
+
+            # Critical: Create unique index for duplicate prevention
+            # If this fails, the notification system cannot guarantee deduplication
+            try:
+                await db.execute("""
+                    CREATE UNIQUE INDEX IF NOT EXISTS idx_notification_queue_user_product_unsent 
+                    ON notification_queue(user_id, product_id) 
+                    WHERE sent_at IS NULL
+                """)
+                logger.info("Successfully created unique index for notification deduplication")
+            except Exception as e:
+                error_msg = f"CRITICAL: Failed to create unique index for notification_queue (dedupe_success={dedupe_success}): {e}"
+                logger.error(error_msg)
+                # If deduplication was successful but index creation failed,
+                # this indicates a database issue that needs immediate attention
+                if dedupe_success:
+                    logger.error("Database may be corrupted or incompatible - unique index creation failed after successful deduplication")
+                raise RuntimeError(error_msg)
+            
+            # Pagination state indexes
+            await db.execute("CREATE INDEX IF NOT EXISTS idx_pagination_state_user ON pagination_state(user_id, created_at DESC)")
+            
+            # Custom message queue indexes
+            await db.execute("CREATE INDEX IF NOT EXISTS idx_custom_message_queue_user_sent ON custom_message_queue(user_id, sent_at)")
+            
+            # Translation cache indexes
+            await db.execute("CREATE INDEX IF NOT EXISTS idx_translation_cache_lookup ON translation_cache(source_text, source_lang, target_lang)")
+            await db.execute("CREATE INDEX IF NOT EXISTS idx_translation_cache_last_used ON translation_cache(last_used DESC)")
+
+            # Bot file ID cache indexes
+            await db.execute("CREATE INDEX IF NOT EXISTS idx_bot_file_id_cache_bot_username ON bot_file_id_cache(bot_username)")
+            await db.execute("CREATE INDEX IF NOT EXISTS idx_canonical_media_product ON canonical_media(product_id)")
+            await db.execute("CREATE INDEX IF NOT EXISTS idx_canonical_media_origin ON canonical_media(origin_chat_id, origin_message_id)")
+            await db.execute("CREATE INDEX IF NOT EXISTS idx_bot_media_file_ids_bot ON bot_media_file_ids(bot_identifier)")
+            await db.execute("CREATE INDEX IF NOT EXISTS idx_bot_media_file_ids_valid ON bot_media_file_ids(bot_identifier, is_valid)")
+            await db.execute("CREATE INDEX IF NOT EXISTS idx_blocked_entities_user ON blocked_entities(telegram_user_id)")
+            await db.execute("CREATE INDEX IF NOT EXISTS idx_blocked_entities_ip ON blocked_entities(ip_address)")
+            await db.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_blocked_entities_user_perm ON blocked_entities(telegram_user_id) WHERE telegram_user_id IS NOT NULL AND is_permanent = 1")
+            await db.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_blocked_entities_ip_perm ON blocked_entities(ip_address) WHERE ip_address IS NOT NULL AND is_permanent = 1")
+
+            # Bot users language index
+            await db.execute("CREATE INDEX IF NOT EXISTS idx_bot_users_language_code ON bot_users(language)")
+
+            # Broadcast chats indexes
+            await db.execute("CREATE INDEX IF NOT EXISTS idx_broadcast_chats_bot_username ON broadcast_chats(bot_username)")
+            await db.execute("CREATE INDEX IF NOT EXISTS idx_broadcast_chats_enabled ON broadcast_chats(bot_username, enabled) WHERE enabled = 1")
+
+            logger.info("Database indexes created successfully")
+            
+            await db.commit()
+            logger.info("Database initialized successfully")
+
+    async def _init_product_search_index(self, db):
+        """Create and backfill the optional FTS5 product search index."""
+        try:
+            await db.execute("""
+                CREATE VIRTUAL TABLE IF NOT EXISTS product_search USING fts5(
+                    caption,
+                    category,
+                    subcategory,
+                    content='products',
+                    content_rowid='id',
+                    tokenize='unicode61'
+                )
+            """)
+            await db.execute("""
+                CREATE TRIGGER IF NOT EXISTS products_ai_search AFTER INSERT ON products BEGIN
+                    INSERT INTO product_search(rowid, caption, category, subcategory)
+                    VALUES (new.id, coalesce(new.caption, ''), coalesce(new.category, ''), coalesce(new.subcategory, ''));
+                END
+            """)
+            await db.execute("""
+                CREATE TRIGGER IF NOT EXISTS products_ad_search AFTER DELETE ON products BEGIN
+                    INSERT INTO product_search(product_search, rowid, caption, category, subcategory)
+                    VALUES ('delete', old.id, coalesce(old.caption, ''), coalesce(old.category, ''), coalesce(old.subcategory, ''));
+                END
+            """)
+            await db.execute("""
+                CREATE TRIGGER IF NOT EXISTS products_au_search AFTER UPDATE ON products BEGIN
+                    INSERT INTO product_search(product_search, rowid, caption, category, subcategory)
+                    VALUES ('delete', old.id, coalesce(old.caption, ''), coalesce(old.category, ''), coalesce(old.subcategory, ''));
+                    INSERT INTO product_search(rowid, caption, category, subcategory)
+                    VALUES (new.id, coalesce(new.caption, ''), coalesce(new.category, ''), coalesce(new.subcategory, ''));
+                END
+            """)
+            await db.execute("""
+                INSERT INTO product_search(rowid, caption, category, subcategory)
+                SELECT id, coalesce(caption, ''), coalesce(category, ''), coalesce(subcategory, '')
+                FROM products
+                WHERE id NOT IN (SELECT rowid FROM product_search)
+            """)
+            logger.info("Product FTS search index initialized")
+        except aiosqlite.OperationalError as e:
+            logger.warning("SQLite FTS5 unavailable; falling back to LIKE search: %s", e)
+            try:
+                await db.execute("DROP TRIGGER IF EXISTS products_ai_search")
+                await db.execute("DROP TRIGGER IF EXISTS products_ad_search")
+                await db.execute("DROP TRIGGER IF EXISTS products_au_search")
+                await db.execute("DROP TABLE IF EXISTS product_search")
+            except aiosqlite.OperationalError:
+                pass
+
+    @staticmethod
+    def _build_fts_query(query: str) -> Optional[str]:
+        """Build a conservative FTS5 prefix query from user input."""
+        terms = re.findall(r"[A-Za-z0-9_]+", (query or "").lower())
+        if not terms:
+            return None
+        return " ".join(f"{term}*" for term in terms[:8])
+
+    async def _has_product_search_index(self, db) -> bool:
+        """Return True when the optional FTS5 table exists."""
+        async with db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'product_search'"
+        ) as cursor:
+            return await cursor.fetchone() is not None
+    
+    async def _dedupe_notification_queue(self, db):
+        """
+        Remove duplicate notifications, keeping the earliest entry for each
+        (user_id, product_id, sent_at IS NULL) combination.
+        """
+        try:
+            await db.execute("""
+                DELETE FROM notification_queue
+                WHERE sent_at IS NULL
+                  AND id NOT IN (
+                      SELECT MIN(id) FROM notification_queue
+                      WHERE sent_at IS NULL
+                      GROUP BY user_id, product_id
+                  )
+            """)
+            return True
+        except Exception as e:
+            logger.warning(f"Could not dedupe notification_queue: {e}")
+            return False
+    
+    async def _migrate_existing_media_groups(self, db):
+        """
+        Migrate existing media groups to populate additional_message_ids.
+        For media groups created before this fix, we infer message IDs based on
+        the assumption that media group messages are sent sequentially.
+        """
+        try:
+            # Find all products with additional_file_ids but no additional_message_ids
+            cursor = await db.execute("""
+                SELECT id, message_id, additional_file_ids
+                FROM products
+                WHERE additional_file_ids IS NOT NULL 
+                  AND additional_file_ids != ''
+                  AND (additional_message_ids IS NULL OR additional_message_ids = '')
+            """)
+            products_to_migrate = await cursor.fetchall()
+            
+            if not products_to_migrate:
+                logger.info("No media groups need message ID migration")
+                return
+            
+            logger.info(f"Found {len(products_to_migrate)} media groups needing message ID migration")
+            
+            migrated_count = 0
+            for product_id, first_message_id, additional_file_ids_json in products_to_migrate:
+                try:
+                    # Parse the additional file IDs to get the count
+                    import json
+                    file_data = json.loads(additional_file_ids_json)
+                    num_additional_files = len(file_data)
+                    
+                    # Infer sequential message IDs starting from first_message_id + 1
+                    # This assumes Telegram sends media group messages sequentially
+                    additional_msg_ids = [first_message_id + i + 1 for i in range(num_additional_files)]
+                    additional_msg_ids_json = json.dumps(additional_msg_ids)
+                    
+                    # Update the product
+                    await db.execute("""
+                        UPDATE products 
+                        SET additional_message_ids = ?
+                        WHERE id = ?
+                    """, (additional_msg_ids_json, product_id))
+                    
+                    migrated_count += 1
+                    logger.debug(f"Migrated product {product_id}: inferred {num_additional_files} message IDs")
+                    
+                except Exception as e:
+                    logger.warning(f"Failed to migrate product {product_id}: {e}")
+                    continue
+            
+            await db.commit()
+            logger.info(f"Successfully migrated {migrated_count} media groups with inferred message IDs")
+            
+        except Exception as e:
+            logger.error(f"Error during media group migration: {e}")
+    
+    async def _migrate_bot_username_for_existing_products(self, db):
+        """
+        Migrate existing products to populate bot_username.
+        For products created before this fix, we set bot_username to None
+        which will trigger bot-specific file ID resolution on first access.
+        """
+        try:
+            # Count products without bot_username
+            cursor = await db.execute("""
+                SELECT COUNT(*) FROM products
+                WHERE bot_username IS NULL
+            """)
+            row = await cursor.fetchone()
+            count = row[0] if row else 0
+            
+            if count == 0:
+                logger.info("All products already have bot_username populated")
+                return
+            
+            logger.info(f"Found {count} products without bot_username - they will use fallback file ID resolution")
+            # Note: We don't need to do anything here - products with NULL bot_username
+            # will automatically trigger bot-specific file ID resolution when accessed
+            
+        except Exception as e:
+            logger.error(f"Error checking bot_username migration: {e}")
+    
+    async def get_next_free_id(self) -> int:
+        """Get the next available product ID by finding gaps in the sequence.
+
+        If gaps exist (e.g., IDs 1, 2, 4 exist, 3 is deleted), returns the lowest gap (3).
+        Otherwise returns the next sequential ID after the highest existing ID.
+
+        Returns:
+            Next available product ID to use
+        """
+        async with aiosqlite.connect(self.db_path) as db:
+            # Find the lowest gap in the ID sequence
+            async with db.execute("""
+                SELECT id + 1 as gap
+                FROM products
+                WHERE (id + 1) NOT IN (SELECT id FROM products)
+                ORDER BY gap
+                LIMIT 1
+            """) as cursor:
+                row = await cursor.fetchone()
+                if row:
+                    return row[0]
+
+            # No gaps found - get the next ID after the highest existing ID
+            async with db.execute("SELECT MAX(id) FROM products") as cursor:
+                row = await cursor.fetchone()
+                max_id = row[0] if row and row[0] else 0
+                return max_id + 1
+
+    async def add_product(
+        self,
+        file_id: str,
+        file_type: str,
+        caption: Optional[str],
+        message_id: int,
+        chat_id: int,
+        media_group_id: Optional[str] = None,
+        additional_file_ids: Optional[str] = None,
+        additional_message_ids: Optional[str] = None,
+        category: Optional[str] = None,
+        subcategory: Optional[str] = None,
+        bot_username: Optional[str] = None
+    ) -> int:
+        """Add a new product to the database with ID recycling.
+
+        Finds and reuses the lowest available ID (including gaps from deleted products)
+        instead of always appending to the end. This keeps menu numbers clean and low.
+        """
+        async with aiosqlite.connect(self.db_path) as db:
+            try:
+                # Get the next free ID (reusing gaps if they exist)
+                next_id = await self.get_next_free_id()
+
+                cursor = await db.execute("""
+                    INSERT INTO products (id, file_id, file_type, caption, message_id, chat_id,
+                                        media_group_id, additional_file_ids, additional_message_ids, category, subcategory, bot_username, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (next_id, file_id, file_type, caption or "", message_id, chat_id,
+                      media_group_id, additional_file_ids, additional_message_ids, category, subcategory,
+                      self.normalize_bot_username(bot_username), datetime.now()))
+                await db.commit()
+                product_id = next_id
+                logger.info(f"Product added: ID={product_id}, message_id={message_id}, category={category}, bot={bot_username}")
+                return product_id
+            except aiosqlite.IntegrityError:
+                logger.warning(f"Product already exists: message_id={message_id}, chat_id={chat_id}")
+                return -1
+    
+    async def get_product(self, product_id: int) -> Optional[Dict[str, Any]]:
+        """Get a product by ID."""
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute("""
+                SELECT * FROM products WHERE id = ?
+            """, (product_id,)) as cursor:
+                row = await cursor.fetchone()
+                if row:
+                    return dict(row)
+                return None
+    
+    async def get_all_products(self, limit: int = None, offset: int = 0) -> List[Dict[str, Any]]:
+        """Get all products with pagination."""
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            query = "SELECT * FROM products ORDER BY created_at DESC"
+            if limit:
+                query += f" LIMIT {limit} OFFSET {offset}"
+            async with db.execute(query) as cursor:
+                rows = await cursor.fetchall()
+                return [dict(row) for row in rows]
+    
+    async def count_products(self) -> int:
+        """Get total number of products."""
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute("SELECT COUNT(*) FROM products") as cursor:
+                row = await cursor.fetchone()
+                return row[0] if row else 0
+    
+    async def count_products_excluding_categories(self, excluded_categories: List[str]) -> int:
+        """
+        Count products excluding those in specified categories.
+        Products with no category assigned (NULL or empty string) are included.
+        
+        Args:
+            excluded_categories: List of category names to exclude
+        
+        Returns:
+            Count of products excluding specified categories
+        """
+        async with aiosqlite.connect(self.db_path) as db:
+            if not excluded_categories:
+                # If no categories to exclude, count all products
+                async with db.execute("SELECT COUNT(*) FROM products") as cursor:
+                    row = await cursor.fetchone()
+                    return row[0] if row else 0
+            
+            # Build placeholders for SQL query
+            placeholders = ','.join('?' * len(excluded_categories))
+            query = f"""
+                SELECT COUNT(*) FROM products 
+                WHERE (category IS NULL OR category = '') OR category NOT IN ({placeholders})
+            """
+            
+            async with db.execute(query, excluded_categories) as cursor:
+                row = await cursor.fetchone()
+                return row[0] if row else 0
+    
+    async def search_products(self, query: str, limit: int = None, offset: int = 0) -> List[Dict[str, Any]]:
+        """Search products by caption (for fuzzy search filtering).
+        Excludes products from Dated Proofs, Client Touchdowns, and Announcements categories.
+        """
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            sql_query = f"""
+                SELECT * FROM products 
+                WHERE caption LIKE ?
+                  AND (category IS NULL OR category = '' OR category NOT IN ({_EXCLUDED_PLACEHOLDERS}))
+                ORDER BY created_at DESC
+            """
+            if limit:
+                sql_query += f" LIMIT {limit} OFFSET {offset}"
+            async with db.execute(sql_query, (f"%{query}%", *EXCLUDED_FROM_ALL_PRODUCTS)) as cursor:
+                rows = await cursor.fetchall()
+                return [dict(row) for row in rows]
+
+    async def search_products_filtered(
+        self,
+        query: str,
+        excluded_categories: List[str],
+        limit: int = 24,
+        offset: int = 0,
+    ) -> List[Dict[str, Any]]:
+        """Search caption, category, and subcategory while excluding certain categories.
+
+        Uses the optimized connection (busy_timeout + cache_size) to avoid
+        repeating PRAGMA setup at every call site.
+        """
+        pattern = f"%{query.lower()}%"
+        placeholders = ",".join("?" * len(excluded_categories))
+        async with self.get_connection() as db:
+            db.row_factory = aiosqlite.Row
+            fts_query = self._build_fts_query(query)
+            if fts_query and await self._has_product_search_index(db):
+                try:
+                    sql = f"""
+                        SELECT p.*
+                        FROM product_search
+                        JOIN products p ON p.id = product_search.rowid
+                        WHERE product_search MATCH ?
+                          AND (p.category IS NULL OR p.category = '' OR p.category NOT IN ({placeholders}))
+                        ORDER BY p.created_at DESC
+                        LIMIT ? OFFSET ?
+                    """
+                    async with db.execute(
+                        sql, (fts_query, *excluded_categories, limit, offset)
+                    ) as cursor:
+                        rows = await cursor.fetchall()
+                        return [dict(row) for row in rows]
+                except aiosqlite.OperationalError as e:
+                    logger.warning("FTS product search failed; falling back to LIKE search: %s", e)
+
+            sql = f"""
+                SELECT * FROM products
+                WHERE (LOWER(caption) LIKE ? OR LOWER(category) LIKE ? OR LOWER(subcategory) LIKE ?)
+                  AND (category IS NULL OR category = '' OR category NOT IN ({placeholders}))
+                ORDER BY created_at DESC
+                LIMIT ? OFFSET ?
+            """
+            async with db.execute(
+                sql, (pattern, pattern, pattern, *excluded_categories, limit, offset)
+            ) as cursor:
+                rows = await cursor.fetchall()
+                return [dict(row) for row in rows]
+
+    async def count_products_filtered(
+        self,
+        query: str,
+        excluded_categories: List[str],
+    ) -> int:
+        """Count products matching search_products_filtered criteria."""
+        pattern = f"%{query.lower()}%"
+        placeholders = ",".join("?" * len(excluded_categories))
+        async with self.get_connection() as db:
+            fts_query = self._build_fts_query(query)
+            if fts_query and await self._has_product_search_index(db):
+                try:
+                    sql = f"""
+                        SELECT COUNT(*)
+                        FROM product_search
+                        JOIN products p ON p.id = product_search.rowid
+                        WHERE product_search MATCH ?
+                          AND (p.category IS NULL OR p.category = '' OR p.category NOT IN ({placeholders}))
+                    """
+                    async with db.execute(sql, (fts_query, *excluded_categories)) as cursor:
+                        row = await cursor.fetchone()
+                        return row[0] if row else 0
+                except aiosqlite.OperationalError as e:
+                    logger.warning("FTS product count failed; falling back to LIKE search: %s", e)
+
+            sql = f"""
+                SELECT COUNT(*) FROM products
+                WHERE (LOWER(caption) LIKE ? OR LOWER(category) LIKE ? OR LOWER(subcategory) LIKE ?)
+                  AND (category IS NULL OR category = '' OR category NOT IN ({placeholders}))
+            """
+            async with db.execute(sql, (pattern, pattern, pattern, *excluded_categories)) as cursor:
+                row = await cursor.fetchone()
+                return row[0] if row else 0
+
+    async def get_user_subscription(self, user_id: int) -> Optional[bool]:
+        """Return the is_subscribed flag for user_id, or None if user not found."""
+        async with self.get_connection() as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                "SELECT is_subscribed FROM bot_users WHERE user_id = ?", (user_id,)
+            ) as cursor:
+                row = await cursor.fetchone()
+                return bool(row["is_subscribed"]) if row else None
+
+    async def update_user_subscription(self, user_id: int, is_subscribed: bool) -> None:
+        """Upsert the is_subscribed flag for user_id (atomic INSERT OR REPLACE)."""
+        value = 1 if is_subscribed else 0
+        async with self.get_connection() as db:
+            await db.execute(
+                """
+                INSERT INTO bot_users (user_id, is_subscribed) VALUES (?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET is_subscribed = excluded.is_subscribed
+                """,
+                (user_id, value),
+            )
+            await db.commit()
+    
+    async def get_all_products_for_search(self) -> List[Dict[str, Any]]:
+        """
+        Get all products for fuzzy search (no pagination).
+        Excludes products from Dated Proofs, Client Touchdowns, and Announcements categories.
+        Only fetches columns needed for search and inline result building.
+        """
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+
+            query = f"""
+                SELECT id, caption, category, subcategory, file_id, file_type,
+                       bot_username, chat_id, message_id, created_at
+                FROM products
+                WHERE (category IS NULL OR category = '' OR category NOT IN ({_EXCLUDED_PLACEHOLDERS}))
+                ORDER BY created_at DESC
+            """
+
+            async with db.execute(query, EXCLUDED_FROM_ALL_PRODUCTS) as cursor:
+                rows = await cursor.fetchall()
+                return [dict(row) for row in rows]
+    
+    async def get_all_products_excluding_categories(self, excluded_categories: List[str], limit: int = None, offset: int = 0) -> List[Dict[str, Any]]:
+        """
+        Get all products excluding those in specified categories.
+        Products with no category assigned (NULL or empty string) are included.
+        
+        Args:
+            excluded_categories: List of category names to exclude (e.g., ['DATEDPROOFS', 'CLIENTTOUCHDOWNS'])
+            limit: Maximum number of products to return (optional)
+            offset: Number of products to skip (for pagination, default 0)
+        
+        Returns:
+            List of product dictionaries excluding products from specified categories
+        """
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            
+            if not excluded_categories:
+                # If no categories to exclude, return all products
+                query = "SELECT * FROM products ORDER BY created_at DESC"
+                if limit is not None:
+                    query += f" LIMIT {limit} OFFSET {offset}"
+                async with db.execute(query) as cursor:
+                    rows = await cursor.fetchall()
+                    return [dict(row) for row in rows]
+            
+            # Build placeholders for SQL query
+            placeholders = ','.join('?' * len(excluded_categories))
+            query = f"""
+                SELECT * FROM products 
+                WHERE (category IS NULL OR category = '') OR category NOT IN ({placeholders})
+                ORDER BY created_at DESC
+            """
+            if limit is not None:
+                query += f" LIMIT {limit} OFFSET {offset}"
+            
+            async with db.execute(query, excluded_categories) as cursor:
+                rows = await cursor.fetchall()
+                return [dict(row) for row in rows]
+    
+    async def delete_product(self, product_id: int) -> bool:
+        """Delete a product by ID.
+
+        Space reclamation (VACUUM) is intentionally omitted here.  Running
+        VACUUM after every deletion is expensive, blocks all writers, and is
+        harmful to latency under load.  SQLite in WAL mode recycles free pages
+        automatically, so no explicit VACUUM is needed for normal operation.
+        If periodic maintenance is required, call ``run_maintenance()`` from a
+        scheduled job instead.
+        """
+        async with aiosqlite.connect(self.db_path) as db:
+            cursor = await db.execute("DELETE FROM products WHERE id = ?", (product_id,))
+            await db.commit()
+            deleted = cursor.rowcount > 0
+            if deleted:
+                logger.info(f"Product deleted: ID={product_id}")
+            return deleted
+    
+    async def get_product_by_message(self, message_id: int, chat_id: int) -> Optional[Dict[str, Any]]:
+        """Get product by message_id and chat_id."""
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute("""
+                SELECT * FROM products WHERE message_id = ? AND chat_id = ?
+            """, (message_id, chat_id)) as cursor:
+                row = await cursor.fetchone()
+                if row:
+                    return dict(row)
+                return None
+    
+    async def save_pagination_state(
+        self,
+        user_id: int,
+        state_type: str,
+        query: Optional[str],
+        page: int
+    ):
+        """Save pagination state for a user."""
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("""
+                INSERT OR REPLACE INTO pagination_state (user_id, state_type, query, page, created_at)
+                VALUES (?, ?, ?, ?, ?)
+            """, (user_id, state_type, query or "", page, datetime.now()))
+            await db.commit()
+    
+    async def get_pagination_state(
+        self,
+        user_id: int,
+        state_type: str,
+        query: Optional[str]
+    ) -> Optional[int]:
+        """Get pagination state for a user."""
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute("""
+                SELECT page FROM pagination_state 
+                WHERE user_id = ? AND state_type = ? AND query = ?
+            """, (user_id, state_type, query or "")) as cursor:
+                row = await cursor.fetchone()
+                return row[0] if row else None
+    
+    async def get_latest_pagination_state(self, user_id: int) -> Optional[Dict[str, Any]]:
+        """Get the most recent pagination state for a user.
+        
+        Returns:
+            A dict with state_type, query, and page, or None if no state exists.
+        """
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute("""
+                SELECT state_type, query, page FROM pagination_state
+                WHERE user_id = ?
+                ORDER BY created_at DESC
+                LIMIT 1
+            """, (user_id,)) as cursor:
+                row = await cursor.fetchone()
+                if row:
+                    return {
+                        "state_type": row["state_type"],
+                        "query": row["query"],
+                        "page": row["page"]
+                    }
+                return None
+    
+    async def cleanup_old_pagination_states(self, minutes: int = 10):
+        """Clean up pagination states older than specified minutes."""
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("""
+                DELETE FROM pagination_state 
+                WHERE datetime(created_at) < datetime('now', '-' || ? || ' minutes')
+            """, (minutes,))
+            await db.commit()
+    
+    async def save_last_search(self, user_id: int, query: str, page: int):
+        """Save user's last search query and page."""
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("""
+                INSERT OR REPLACE INTO user_last_search (user_id, query, page, updated_at)
+                VALUES (?, ?, ?, ?)
+            """, (user_id, query, page, datetime.now()))
+            await db.commit()
+    
+    async def get_last_search(self, user_id: int) -> Optional[Dict[str, Any]]:
+        """Get user's last search query and page."""
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute("""
+                SELECT query, page FROM user_last_search WHERE user_id = ?
+            """, (user_id,)) as cursor:
+                row = await cursor.fetchone()
+                if row:
+                    return {"query": row["query"], "page": row["page"]}
+                return None
+    
+    async def add_ignored_message(self, message_id: int, chat_id: int):
+        """Add a message to the ignore list (for deleted products)."""
+        async with aiosqlite.connect(self.db_path) as db:
+            try:
+                await db.execute("""
+                    INSERT OR IGNORE INTO ignored_messages (message_id, chat_id, created_at)
+                    VALUES (?, ?, ?)
+                """, (message_id, chat_id, datetime.now()))
+                await db.commit()
+                logger.info(f"Added message {message_id} from chat {chat_id} to ignore list")
+            except Exception as e:
+                logger.error(f"Error adding to ignore list: {e}")
+    
+    async def is_message_ignored(self, message_id: int, chat_id: int) -> bool:
+        """Check if a message is in the ignore list."""
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute("""
+                SELECT 1 FROM ignored_messages 
+                WHERE message_id = ? AND chat_id = ?
+            """, (message_id, chat_id)) as cursor:
+                row = await cursor.fetchone()
+                return row is not None
+    
+    async def get_or_create_media_group_product(self, media_group_id: str, chat_id: int) -> Optional[int]:
+        """Get existing product_id for a media group or return None if it doesn't exist."""
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute("""
+                SELECT product_id FROM media_groups 
+                WHERE media_group_id = ? AND chat_id = ?
+            """, (media_group_id, chat_id)) as cursor:
+                row = await cursor.fetchone()
+                return row[0] if row else None
+    
+    async def register_media_group(self, media_group_id: str, chat_id: int, product_id: int):
+        """Register a media group with its product."""
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("""
+                INSERT OR REPLACE INTO media_groups (media_group_id, chat_id, product_id, created_at)
+                VALUES (?, ?, ?, ?)
+            """, (media_group_id, chat_id, product_id, datetime.now()))
+            await db.commit()
+    
+    async def update_product_media(self, product_id: int, additional_file_ids: str, additional_message_ids: str = None):
+        """Update a product's additional file IDs and message IDs for media groups."""
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("""
+                UPDATE products SET additional_file_ids = ?, additional_message_ids = ? WHERE id = ?
+            """, (additional_file_ids, additional_message_ids, product_id))
+            await db.commit()
+    
+    async def update_compressed_file_id(self, product_id: int, compressed_file_id: str):
+        """
+        Store compressed video file ID for a product.
+        
+        Args:
+            product_id: Product ID
+            compressed_file_id: Telegram file_id of the compressed video
+        """
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("""
+                UPDATE products SET compressed_file_id = ? WHERE id = ?
+            """, (compressed_file_id, product_id))
+            await db.commit()
+            logger.info(f"Updated compressed_file_id for product {product_id}")
+    
+    async def get_compressed_file_id(self, product_id: int) -> Optional[str]:
+        """
+        Get compressed video file ID for a product.
+        
+        Args:
+            product_id: Product ID
+            
+        Returns:
+            Compressed file_id or None if not available
+        """
+        try:
+            async with aiosqlite.connect(self.db_path) as db:
+                async with db.execute("""
+                    SELECT compressed_file_id FROM products WHERE id = ?
+                """, (product_id,)) as cursor:
+                    row = await cursor.fetchone()
+                    if row and row[0]:
+                        return row[0]
+                    return None
+        except Exception as e:
+            logger.exception(f"Error getting compressed file_id for product {product_id}: {e}")
+            return None
+    
+    async def get_products_by_category(self, category: str, limit: int = None, offset: int = 0) -> List[Dict[str, Any]]:
+        """Get products filtered by category."""
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            query = "SELECT * FROM products WHERE category = ? ORDER BY created_at DESC"
+            if limit:
+                query += f" LIMIT {limit} OFFSET {offset}"
+            async with db.execute(query, (category,)) as cursor:
+                rows = await cursor.fetchall()
+                return [dict(row) for row in rows]
+    
+    async def count_products_by_category(self, category: str) -> int:
+        """Count products in a category."""
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute("SELECT COUNT(*) FROM products WHERE category = ?", (category,)) as cursor:
+                row = await cursor.fetchone()
+                return row[0] if row else 0
+    
+    async def get_all_category_counts(self) -> Dict[str, int]:
+        """Get product counts for all categories in a single query (optimized)."""
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute("""
+                SELECT category, COUNT(*) as count 
+                FROM products 
+                WHERE category IS NOT NULL 
+                GROUP BY category
+            """) as cursor:
+                rows = await cursor.fetchall()
+                return {row[0]: row[1] for row in rows}
+    
+    async def get_all_categories(self) -> List[str]:
+        """Get list of all unique categories."""
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute("""
+                SELECT DISTINCT category FROM products 
+                WHERE category IS NOT NULL 
+                ORDER BY category
+            """) as cursor:
+                rows = await cursor.fetchall()
+                return [row[0] for row in rows]
+    
+    async def get_products_by_category_and_subcategory(
+        self, category: str, subcategory: str, limit: int = None, offset: int = 0
+    ) -> List[Dict[str, Any]]:
+        """Get products filtered by category and subcategory."""
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            query = "SELECT * FROM products WHERE category = ? AND subcategory = ? ORDER BY created_at DESC"
+            if limit:
+                query += f" LIMIT {limit} OFFSET {offset}"
+            async with db.execute(query, (category, subcategory)) as cursor:
+                rows = await cursor.fetchall()
+                return [dict(row) for row in rows]
+    
+    async def count_products_by_category_and_subcategory(self, category: str, subcategory: str) -> int:
+        """Count products in a category and subcategory."""
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute(
+                "SELECT COUNT(*) FROM products WHERE category = ? AND subcategory = ?",
+                (category, subcategory)
+            ) as cursor:
+                row = await cursor.fetchone()
+                return row[0] if row else 0
+    
+    async def get_subcategories_with_counts(self, category: str) -> List[Dict[str, Any]]:
+        """Get subcategories for a category with product counts."""
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute("""
+                SELECT subcategory, COUNT(*) as count
+                FROM products
+                WHERE category = ? AND subcategory IS NOT NULL
+                GROUP BY subcategory
+                ORDER BY subcategory
+            """, (category,)) as cursor:
+                rows = await cursor.fetchall()
+                return [{"subcategory": row[0], "count": row[1]} for row in rows]
+    
+    async def get_all_subcategories_with_counts(self) -> Dict[str, List[Dict[str, Any]]]:
+        """Get all subcategories for all categories with product counts in a single query."""
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute("""
+                SELECT category, subcategory, COUNT(*) as count
+                FROM products
+                WHERE subcategory IS NOT NULL
+                GROUP BY category, subcategory
+                ORDER BY category, subcategory
+            """) as cursor:
+                rows = await cursor.fetchall()
+                # Group by category
+                result = {}
+                for row in rows:
+                    category = row[0]
+                    if category not in result:
+                        result[category] = []
+                    result[category].append({"subcategory": row[1], "count": row[2]})
+                return result
+    
+    async def update_product_category(self, product_id: int, category: str, subcategory: Optional[str] = None):
+        """Update a product's category, subcategory, and timestamp.
+
+        Updates created_at to current time so recategorized products move up in lists,
+        indicating fresh or restocked inventory.
+        """
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("""
+                UPDATE products SET category = ?, subcategory = ?, created_at = ? WHERE id = ?
+            """, (category, subcategory, datetime.now(), product_id))
+            await db.commit()
+
+            # Remove from pending categorization if it exists
+            await db.execute("""
+                DELETE FROM pending_categorization WHERE product_id = ?
+            """, (product_id,))
+            await db.commit()
+    
+    async def add_pending_categorization(self, product_id: int):
+        """Mark a product as needing categorization."""
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("""
+                INSERT OR IGNORE INTO pending_categorization (product_id, notified_at)
+                VALUES (?, ?)
+            """, (product_id, datetime.now()))
+            await db.commit()
+    
+    async def remove_pending_categorization(self, product_id: int):
+        """Remove a product from pending categorization."""
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("""
+                DELETE FROM pending_categorization WHERE product_id = ?
+            """, (product_id,))
+            await db.commit()
+    
+    async def get_pending_categorizations(self) -> List[int]:
+        """Get list of product IDs that need categorization."""
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute("""
+                SELECT product_id FROM pending_categorization ORDER BY notified_at
+            """) as cursor:
+                rows = await cursor.fetchall()
+                return [row[0] for row in rows]
+    
+    async def track_user(self, user_id: int, username: Optional[str] = None, 
+                        first_name: Optional[str] = None, last_name: Optional[str] = None,
+                        bot_username: Optional[str] = None):
+        """
+        Track or update a bot user.
+        
+        Note: bot_username is only set/updated if the database value is NULL.
+        - On first interaction: bot_username is recorded
+        - On subsequent interactions: bot_username is preserved (not overwritten)
+        - This ensures analytics show which bot the user first interacted with
+        """
+        if await self.is_entity_blocked(telegram_user_id=user_id, username=username):
+            logger.info("[block] denied_registration user_id=%s username=%s", user_id, username or "")
+            return
+        async with aiosqlite.connect(self.db_path) as db:
+            # Check if user exists
+            async with db.execute("SELECT user_id FROM bot_users WHERE user_id = ?", (user_id,)) as cursor:
+                exists = await cursor.fetchone()
+            
+            if exists:
+                # Update existing user
+                await db.execute("""
+                    UPDATE bot_users 
+                    SET username = ?, first_name = ?, last_name = ?, 
+                        last_seen = ?, interaction_count = interaction_count + 1,
+                        bot_username = COALESCE(?, bot_username)
+                    WHERE user_id = ?
+                """, (username, first_name, last_name, datetime.now(), bot_username, user_id))
+            else:
+                # Insert new user
+                await db.execute("""
+                    INSERT INTO bot_users (user_id, username, first_name, last_name, first_seen, last_seen, bot_username)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                """, (user_id, username, first_name, last_name, datetime.now(), datetime.now(), bot_username))
+            
+            await db.commit()
+    
+    async def get_all_users(self) -> List[Dict[str, Any]]:
+        """Get all bot users."""
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute("""
+                SELECT * FROM bot_users ORDER BY last_seen DESC
+            """) as cursor:
+                rows = await cursor.fetchall()
+                return [dict(row) for row in rows]
+    
+    async def get_users_paginated(self, limit: int = 10, offset: int = 0) -> tuple[int, List[Dict[str, Any]]]:
+        """
+        Get paginated list of bot users with total count.
+        
+        Args:
+            limit: Number of users per page
+            offset: Number of users to skip
+        
+        Returns:
+            Tuple of (total_count, users_list)
+        """
+        async with aiosqlite.connect(self.db_path) as db:
+            # Get total count
+            async with db.execute("SELECT COUNT(*) FROM bot_users") as cursor:
+                total = (await cursor.fetchone())[0]
+            
+            # Get paginated results
+            db.row_factory = aiosqlite.Row
+            async with db.execute("""
+                SELECT * FROM bot_users ORDER BY last_seen DESC LIMIT ? OFFSET ?
+            """, (limit, offset)) as cursor:
+                rows = await cursor.fetchall()
+                return total, [dict(row) for row in rows]
+    
+    async def count_users(self) -> int:
+        """Get total number of users."""
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute("SELECT COUNT(*) FROM bot_users") as cursor:
+                row = await cursor.fetchone()
+                return row[0] if row else 0
+    
+    async def get_user_by_id(self, user_id: int) -> Optional[Dict[str, Any]]:
+        """Get user details by user ID."""
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute("""
+                SELECT * FROM bot_users WHERE user_id = ?
+            """, (user_id,)) as cursor:
+                row = await cursor.fetchone()
+                return dict(row) if row else None
+    
+    async def get_bot_username_for_user(self, user_id: int) -> Optional[str]:
+        """
+        Get the bot_username for a specific user.
+        Returns None if user not found or bot_username is NULL.
+        """
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute("""
+                SELECT bot_username FROM bot_users WHERE user_id = ?
+            """, (user_id,)) as cursor:
+                row = await cursor.fetchone()
+                return row[0] if row else None
+
+    async def get_bot_usernames_for_users(self, user_ids: List[int]) -> Dict[int, Optional[str]]:
+        """
+        Bulk fetch bot usernames for multiple users in a single query.
+        Returns a dict mapping user_id -> bot_username (or None if not set).
+        """
+        if not user_ids:
+            return {}
+        placeholders = ','.join('?' * len(user_ids))
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute(f"""
+                SELECT user_id, LOWER(bot_username) FROM bot_users WHERE user_id IN ({placeholders})
+            """, tuple(user_ids)) as cursor:
+                rows = await cursor.fetchall()
+        result = {row[0]: row[1] for row in rows}
+        for uid in user_ids:
+            result.setdefault(uid, None)
+        return result
+    
+    async def user_exists(self, user_id: int) -> bool:
+        """Check if a user exists in the database."""
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute("""
+                SELECT user_id FROM bot_users WHERE user_id = ?
+            """, (user_id,)) as cursor:
+                row = await cursor.fetchone()
+                return row is not None
+    
+    async def set_user_notifications(self, user_id: int, enabled: bool):
+        """Enable or disable notifications for a user."""
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("""
+                UPDATE bot_users SET notifications_enabled = ? WHERE user_id = ?
+            """, (1 if enabled else 0, user_id))
+            await db.commit()
+    
+    async def is_user_subscribed(self, user_id: int) -> bool:
+        """Check if user has notifications enabled."""
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute("""
+                SELECT notifications_enabled FROM bot_users WHERE user_id = ?
+            """, (user_id,)) as cursor:
+                row = await cursor.fetchone()
+                # Default to True if user not found
+                return row[0] == 1 if row else True
+    
+    async def get_subscribed_users(self) -> List[int]:
+        """Get list of user IDs with notifications enabled (excluding admins)."""
+        from utils.helpers import get_admin_ids
+        admin_ids = get_admin_ids()
+        
+        if not admin_ids:
+            # No admins to filter, simple query
+            async with aiosqlite.connect(self.db_path) as db:
+                async with db.execute("""
+                    SELECT user_id FROM bot_users WHERE notifications_enabled = 1
+                """) as cursor:
+                    rows = await cursor.fetchall()
+                    return [row[0] for row in rows]
+        
+        # Filter admins in SQL for better performance
+        # Build placeholders safely - length is controlled by admin_ids count
+        num_admins = len(admin_ids)
+        placeholders = ','.join(['?'] * num_admins)
+        query = f"""
+            SELECT user_id FROM bot_users 
+            WHERE notifications_enabled = 1 
+            AND user_id NOT IN ({placeholders})
+        """
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute(query, admin_ids) as cursor:
+                rows = await cursor.fetchall()
+                return [row[0] for row in rows]
+    
+    async def get_subscribed_users_by_bot(self) -> Dict[str, List[int]]:
+        """
+        Get list of user IDs with notifications enabled, grouped by bot_username.
+        Returns a dict mapping bot_username to list of user_ids.
+        Users without a bot_username are included under None key.
+        Excludes admins.
+        """
+        from utils.helpers import get_admin_ids
+        admin_ids = get_admin_ids()
+        
+        result = defaultdict(list)
+        
+        if not admin_ids:
+            # No admins to filter, simple query
+            async with aiosqlite.connect(self.db_path) as db:
+                db.row_factory = aiosqlite.Row
+                async with db.execute("""
+                    SELECT user_id, bot_username FROM bot_users 
+                    WHERE notifications_enabled = 1
+                """) as cursor:
+                    rows = await cursor.fetchall()
+                    for row in rows:
+                        result[row['bot_username']].append(row['user_id'])
+                    return dict(result)
+        
+        # Filter admins in SQL for better performance
+        num_admins = len(admin_ids)
+        placeholders = ','.join(['?'] * num_admins)
+        query = f"""
+            SELECT user_id, bot_username FROM bot_users 
+            WHERE notifications_enabled = 1 
+            AND user_id NOT IN ({placeholders})
+        """
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(query, admin_ids) as cursor:
+                rows = await cursor.fetchall()
+                for row in rows:
+                    result[row['bot_username']].append(row['user_id'])
+                return dict(result)
+    
+    async def get_all_users_by_bot(self) -> Dict[str, List[Dict[str, Any]]]:
+        """
+        Get all users grouped by bot_username.
+        Returns a dict mapping bot_username to list of user dicts.
+        Users without a bot_username are included under None key.
+        """
+        result = defaultdict(list)
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute("""
+                SELECT * FROM bot_users ORDER BY last_seen DESC
+            """) as cursor:
+                rows = await cursor.fetchall()
+                for row in rows:
+                    user_dict = dict(row)
+                    result[user_dict.get('bot_username')].append(user_dict)
+                return dict(result)
+    
+    async def queue_notification(self, user_id: int, product_id: int):
+        """
+        Add a notification to the queue with duplicate prevention.
+        Uses pre-check validation and INSERT OR IGNORE for robust deduplication.
+        """
+        conn = await self._get_optimized_connection()
+        try:
+            # Pre-check: Verify if notification already exists
+            # This prevents unnecessary INSERT attempts and provides early feedback
+            async with conn.execute("""
+                SELECT id FROM notification_queue
+                WHERE user_id = ? AND product_id = ? AND sent_at IS NULL
+            """, (user_id, product_id)) as cursor:
+                existing = await cursor.fetchone()
+                if existing:
+                    logger.debug(f"Notification already queued for user {user_id}, product {product_id} (id={existing[0]})")
+                    return  # Skip insertion - no commit needed
+
+            # Insert notification - OR IGNORE provides additional safety
+            cursor = await conn.execute("""
+                INSERT OR IGNORE INTO notification_queue (user_id, product_id, created_at)
+                VALUES (?, ?, ?)
+            """, (user_id, product_id, datetime.now()))
+
+            if cursor.rowcount == 0:
+                # This should rarely happen due to pre-check, but handles race conditions
+                logger.debug(f"Notification insert was ignored (race condition) for user {user_id}, product {product_id}")
+            else:
+                logger.debug(f"Successfully queued notification for user {user_id}, product {product_id}")
+
+            # Commit only after successful insert
+            await conn.commit()
+
+        except aiosqlite.IntegrityError as e:
+            # Unique index constraint violation - duplicate detected
+            # No commit needed - transaction will be rolled back
+            logger.debug(f"Duplicate notification prevented by unique constraint for user {user_id}, product {product_id}: {e}")
+        except Exception as e:
+            # Log unexpected errors and rollback transaction
+            logger.error(f"Unexpected error queueing notification for user {user_id}, product {product_id}: {e}", exc_info=True)
+            # Transaction will be rolled back automatically when context exits
+        finally:
+            await conn.close()
+
+    async def mark_notification_sent(self, notification_id: int):
+        """Mark a notification as sent."""
+        conn = await self._get_optimized_connection()
+        try:
+            await conn.execute("""
+                UPDATE notification_queue SET sent_at = ? WHERE id = ?
+            """, (datetime.now(), notification_id))
+            await conn.commit()
+        finally:
+            await conn.close()
+
+    async def delete_notification(self, notification_id: int):
+        """Delete a notification from the queue."""
+        conn = await self._get_optimized_connection()
+        try:
+            await conn.execute("""
+                DELETE FROM notification_queue WHERE id = ?
+            """, (notification_id,))
+            await conn.commit()
+        finally:
+            await conn.close()
+    
+    async def get_pending_notifications(self, limit: int = 100) -> List[Dict[str, Any]]:
+        """Get pending notifications from queue."""
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute("""
+                SELECT * FROM notification_queue 
+                WHERE sent_at IS NULL 
+                ORDER BY created_at ASC 
+                LIMIT ?
+            """, (limit,)) as cursor:
+                rows = await cursor.fetchall()
+                return [dict(row) for row in rows]
+    
+    async def get_recent_notifications_count(self, user_id: int, minutes: int = 60) -> int:
+        """Count notifications sent to user in the last N minutes."""
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute("""
+                SELECT COUNT(*) FROM notification_queue
+                WHERE user_id = ? AND sent_at IS NOT NULL
+                AND datetime(sent_at) > datetime('now', '-' || ? || ' minutes')
+            """, (user_id, minutes)) as cursor:
+                row = await cursor.fetchone()
+                return row[0] if row else 0
+
+    async def get_recent_notifications_count_bulk(self, user_ids: List[int], minutes: int = 60) -> Dict[int, int]:
+        """
+        Bulk fetch recent notification counts for multiple users in a single query.
+        Returns a dict mapping user_id -> count of notifications sent in the last N minutes.
+        """
+        if not user_ids:
+            return {}
+        cutoff = (datetime.now() - timedelta(minutes=minutes)).isoformat()
+        placeholders = ','.join('?' * len(user_ids))
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute(f"""
+                SELECT user_id, COUNT(*) as cnt
+                FROM notification_queue
+                WHERE user_id IN ({placeholders})
+                  AND sent_at IS NOT NULL
+                  AND sent_at >= ?
+                GROUP BY user_id
+            """, (*user_ids, cutoff)) as cursor:
+                rows = await cursor.fetchall()
+        result = {row[0]: row[1] for row in rows}
+        for uid in user_ids:
+            result.setdefault(uid, 0)
+        return result
+
+    async def claim_pending_notifications(
+        self,
+        limit: int = 100,
+        claim_token: Optional[str] = None,
+        lease_seconds: int = 300,
+        claimed_by: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        """
+        Atomically claim pending notifications for processing.
+
+        This prevents duplicate processing across concurrent workers by:
+        1. Selecting unclaimed or expired notifications
+        2. Marking them with a claim token and timestamp
+        3. Returning the claimed notifications
+
+        Args:
+            limit: Maximum number of notifications to claim
+            claim_token: Unique token for this claim (auto-generated if None)
+            lease_seconds: How long the claim is valid (default 300s/5min)
+            claimed_by: Optional identifier for the claiming instance
+
+        Returns:
+            List of claimed notification dicts
+        """
+        if claim_token is None:
+            claim_token = str(uuid.uuid4())
+
+        conn = await self._get_optimized_connection()
+        try:
+            conn.row_factory = aiosqlite.Row
+
+            # Begin transaction for atomicity
+            await conn.execute("BEGIN IMMEDIATE")
+
+            try:
+                # Calculate lease expiry time (absolute time, not relative)
+                now = datetime.now()
+                lease_threshold = now - timedelta(seconds=lease_seconds)
+
+                # Select claimable notifications (not sent, and either unclaimed or lease expired)
+                # Use datetime() to convert claimed_at to datetime for comparison
+                async with conn.execute("""
+                    SELECT * FROM notification_queue
+                    WHERE sent_at IS NULL
+                      AND (claimed_at IS NULL OR datetime(claimed_at) < datetime(?))
+                    ORDER BY created_at ASC
+                    LIMIT ?
+                """, (lease_threshold.isoformat(), limit)) as cursor:
+                    rows = await cursor.fetchall()
+
+                    if not rows:
+                        await conn.commit()
+                        return []
+
+                    # Extract IDs to claim
+                    notification_ids = [row['id'] for row in rows]
+
+                    # Claim these notifications with current timestamp
+                    claim_timestamp = now.isoformat()
+                    placeholders = ','.join('?' * len(notification_ids))
+                    await conn.execute(f"""
+                        UPDATE notification_queue
+                        SET claimed_at = ?,
+                            claim_token = ?,
+                            claimed_by = ?
+                        WHERE id IN ({placeholders})
+                    """, (claim_timestamp, claim_token, claimed_by, *notification_ids))
+
+                    await conn.commit()
+
+                    logger.info(
+                        f"Claimed {len(notification_ids)} notifications with token {claim_token[:8]}... "
+                        f"(claimed_by: {claimed_by or 'unknown'})"
+                    )
+
+                    # Re-fetch the updated rows to return current claim info
+                    async with conn.execute(f"""
+                        SELECT * FROM notification_queue
+                        WHERE id IN ({placeholders})
+                        ORDER BY created_at ASC
+                    """, notification_ids) as cursor2:
+                        updated_rows = await cursor2.fetchall()
+                        return [dict(row) for row in updated_rows]
+
+            except Exception as e:
+                await conn.rollback()
+                logger.error(f"Error claiming notifications: {e}", exc_info=True)
+                raise
+        finally:
+            await conn.close()
+
+    async def release_notification_claim(
+        self,
+        notification_id: Optional[int] = None,
+        claim_token: Optional[str] = None
+    ) -> int:
+        """
+        Release claim on notification(s) so they can be retried.
+
+        Use this when a notification send fails temporarily and should be
+        retried later. Either notification_id OR claim_token must be provided.
+
+        Args:
+            notification_id: Specific notification to release (optional)
+            claim_token: Release all notifications with this claim token (optional)
+
+        Returns:
+            Number of notifications released
+        """
+        if notification_id is None and claim_token is None:
+            raise ValueError("Either notification_id or claim_token must be provided")
+
+        conn = await self._get_optimized_connection()
+        try:
+            if notification_id is not None:
+                # Release specific notification
+                cursor = await conn.execute("""
+                    UPDATE notification_queue
+                    SET claimed_at = NULL,
+                        claim_token = NULL,
+                        claimed_by = NULL
+                    WHERE id = ? AND sent_at IS NULL
+                """, (notification_id,))
+            else:
+                # Release all notifications with this claim token
+                cursor = await conn.execute("""
+                    UPDATE notification_queue
+                    SET claimed_at = NULL,
+                        claim_token = NULL,
+                        claimed_by = NULL
+                    WHERE claim_token = ? AND sent_at IS NULL
+                """, (claim_token,))
+
+            await conn.commit()
+            released_count = cursor.rowcount
+
+            if released_count > 0:
+                logger.info(
+                    f"Released {released_count} notification(s) "
+                    f"(id={notification_id}, token={claim_token[:8] if claim_token else 'N/A'}...)"
+                )
+
+            return released_count
+        finally:
+            await conn.close()
+
+    async def block_user(self, user_id: int) -> list:
+        """Block a user from using the bot and block all their known IPs.
+
+        Returns the list of IP addresses that were added to blocked_ips so the
+        caller can update any in-memory IP-block registry.
+        """
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute(
+                "SELECT username, first_name, last_name FROM bot_users WHERE user_id = ?",
+                (user_id,),
+            ) as cursor:
+                user_row = await cursor.fetchone()
+            await db.execute("""
+                UPDATE bot_users SET is_blocked = 1 WHERE user_id = ?
+            """, (user_id,))
+            await db.execute("""
+                INSERT OR IGNORE INTO blocked_entities
+                (telegram_user_id, username, first_name, last_name, reason, is_permanent)
+                VALUES (?, ?, ?, ?, ?, 1)
+            """, (
+                user_id,
+                user_row[0] if user_row else None,
+                user_row[1] if user_row else None,
+                user_row[2] if user_row else None,
+                f"blocked_user:{user_id}",
+            ))
+            # Collect known IPs for this user
+            async with db.execute(
+                "SELECT ip_address FROM user_ips WHERE user_id = ?", (user_id,)
+            ) as cursor:
+                rows = await cursor.fetchall()
+            ip_list = [row[0] for row in rows]
+            # Persist IP blocks
+            if ip_list:
+                await db.executemany(
+                    "INSERT OR IGNORE INTO blocked_ips (ip_address, reason) VALUES (?, ?)",
+                    [(ip, f"blocked_user:{user_id}") for ip in ip_list],
+                )
+                await db.executemany(
+                    """
+                    INSERT OR IGNORE INTO blocked_entities
+                    (telegram_user_id, ip_address, reason, is_permanent)
+                    VALUES (?, ?, ?, 1)
+                    """,
+                    [(user_id, ip, f"blocked_user:{user_id}") for ip in ip_list],
+                )
+            await db.commit()
+            logger.info("[block] persisted user_id=%s ip_count=%d", user_id, len(ip_list))
+        return ip_list
+
+    async def unblock_user(self, user_id: int) -> list:
+        """Unblock a user and remove all their known IPs from blocked_ips.
+
+        Returns the list of IP addresses that were removed from blocked_ips so the
+        caller can update any in-memory IP-block registry.
+        """
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("""
+                UPDATE bot_users SET is_blocked = 0 WHERE user_id = ?
+            """, (user_id,))
+            await db.execute("DELETE FROM blocked_entities WHERE telegram_user_id = ?", (user_id,))
+            async with db.execute(
+                "SELECT ip_address FROM user_ips WHERE user_id = ?", (user_id,)
+            ) as cursor:
+                rows = await cursor.fetchall()
+            ip_list = [row[0] for row in rows]
+            if ip_list:
+                await db.executemany(
+                    "DELETE FROM blocked_ips WHERE ip_address = ?",
+                    [(ip,) for ip in ip_list],
+                )
+                await db.executemany(
+                    "DELETE FROM blocked_entities WHERE ip_address = ?",
+                    [(ip,) for ip in ip_list],
+                )
+            await db.commit()
+            logger.info("[block] manually_unblocked user_id=%s ip_count=%d", user_id, len(ip_list))
+        return ip_list
+    
+    async def is_user_blocked(self, user_id: int) -> bool:
+        """Check if a user is blocked."""
+        if await self.is_entity_blocked(telegram_user_id=user_id):
+            return True
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute("""
+                SELECT is_blocked FROM bot_users WHERE user_id = ?
+            """, (user_id,)) as cursor:
+                row = await cursor.fetchone()
+                return row[0] == 1 if row else False
+
+    async def is_entity_blocked(
+        self,
+        telegram_user_id: Optional[int] = None,
+        username: Optional[str] = None,
+        ip_address: Optional[str] = None,
+        device_fingerprint: Optional[str] = None,
+    ) -> bool:
+        """Permanent block lookup independent of bot_users lifecycle."""
+        clauses = []
+        params = []
+        if telegram_user_id is not None:
+            clauses.append("telegram_user_id = ?")
+            params.append(telegram_user_id)
+        if username:
+            clauses.append("LOWER(username) = LOWER(?)")
+            params.append(username)
+        if ip_address:
+            clauses.append("ip_address = ?")
+            params.append(ip_address)
+        if device_fingerprint:
+            clauses.append("device_fingerprint = ?")
+            params.append(device_fingerprint)
+        if not clauses:
+            return False
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute(
+                f"SELECT 1 FROM blocked_entities WHERE is_permanent = 1 AND ({' OR '.join(clauses)}) LIMIT 1",
+                params,
+            ) as cursor:
+                return await cursor.fetchone() is not None
+
+    async def record_user_ip(self, user_id: int, ip_address: str) -> None:
+        """Record (or refresh) an IP address for a user.
+
+        Uses INSERT ... ON CONFLICT so that last_seen is always updated while
+        first_seen is preserved from the original insert.
+        """
+        if await self.is_entity_blocked(telegram_user_id=user_id, ip_address=ip_address):
+            logger.info("[block] denied_ip_refresh user_id=%s ip=%s", user_id, ip_address)
+            return
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("""
+                INSERT INTO user_ips (user_id, ip_address)
+                VALUES (?, ?)
+                ON CONFLICT(user_id, ip_address)
+                DO UPDATE SET last_seen = CURRENT_TIMESTAMP
+            """, (user_id, ip_address))
+            await db.commit()
+
+    async def get_user_ips(self, user_id: int) -> list:
+        """Return all IP addresses ever seen for a user."""
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute(
+                "SELECT ip_address FROM user_ips WHERE user_id = ?", (user_id,)
+            ) as cursor:
+                rows = await cursor.fetchall()
+        return [row[0] for row in rows]
+
+    async def get_all_blocked_ips(self) -> list:
+        """Return all currently blocked IP addresses."""
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute("SELECT ip_address FROM blocked_ips") as cursor:
+                rows = await cursor.fetchall()
+        return [row[0] for row in rows]
+    
+    async def delete_user(self, user_id: int):
+        """
+        Delete a user completely from the database.
+        This is different from blocking - the user can restart the bot and be re-added.
+        Deletes user record and all associated data (notifications, etc.).
+        """
+        async with aiosqlite.connect(self.db_path) as db:
+            # Delete from bot_users (cascade will handle related records)
+            await db.execute("DELETE FROM bot_users WHERE user_id = ?", (user_id,))
+            # Also delete any pending notifications for this user
+            await db.execute("DELETE FROM notification_queue WHERE user_id = ?", (user_id,))
+            # Delete any custom message queue entries
+            await db.execute("DELETE FROM custom_message_queue WHERE user_id = ?", (user_id,))
+            await db.commit()
+    
+    async def delete_users_by_bot(self, bot_username: str):
+        """
+        Delete all users associated with a specific bot.
+        This allows bulk cleanup of users from a particular bot instance.
+        Use bot_username="_untracked_" to delete all users without bot_username.
+        """
+        async with aiosqlite.connect(self.db_path) as db:
+            # First get the user IDs to delete their related data
+            if bot_username == "_untracked_":
+                async with db.execute("""
+                    SELECT user_id FROM bot_users 
+                    WHERE bot_username IS NULL OR bot_username = ''
+                """) as cursor:
+                    user_ids = [row[0] for row in await cursor.fetchall()]
+            else:
+                async with db.execute("""
+                    SELECT user_id FROM bot_users WHERE LOWER(bot_username) = LOWER(?)
+                """, (bot_username,)) as cursor:
+                    user_ids = [row[0] for row in await cursor.fetchall()]
+            
+            if user_ids:
+                # Delete notifications for these users
+                placeholders = ','.join('?' * len(user_ids))
+                await db.execute(f"DELETE FROM notification_queue WHERE user_id IN ({placeholders})", user_ids)
+                await db.execute(f"DELETE FROM custom_message_queue WHERE user_id IN ({placeholders})", user_ids)
+                
+                # Delete the users themselves
+                if bot_username == "_untracked_":
+                    await db.execute("DELETE FROM bot_users WHERE bot_username IS NULL OR bot_username = ''")
+                else:
+                    await db.execute("DELETE FROM bot_users WHERE LOWER(bot_username) = LOWER(?)", (bot_username,))
+                await db.commit()
+            
+            return len(user_ids)
+    
+    async def get_bot_usernames(self) -> List[str]:
+        """
+        Get list of unique bot usernames known to the database, normalized to lowercase.
+
+        Returns the union of:
+        - Bots that have at least one user in ``bot_users``.
+        - Bots that have been registered via ``register_bot_instance`` in
+          ``bot_instances`` (i.e. every bot that has ever started up).
+
+        Using the union ensures that newly-configured bots that haven't yet
+        received any users are still visible in the admin interface and that the
+        "active vs DB" count shown in the logs stays consistent.
+        """
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute("""
+                SELECT LOWER(bot_username) FROM bot_users
+                WHERE bot_username IS NOT NULL AND bot_username != ''
+                UNION
+                SELECT LOWER(bot_username) FROM bot_instances
+                WHERE bot_username IS NOT NULL AND bot_username != ''
+                ORDER BY 1
+            """) as cursor:
+                rows = await cursor.fetchall()
+                return [row[0] for row in rows]
+    
+    async def get_users_count_by_bot(self, bot_username: Optional[str] = None) -> int:
+        """
+        Get count of users for a specific bot or all users if bot_username is None.
+        Use bot_username="_untracked_" to get count of users without bot_username.
+        """
+        async with aiosqlite.connect(self.db_path) as db:
+            if bot_username == "_untracked_":
+                async with db.execute("""
+                    SELECT COUNT(*) FROM bot_users 
+                    WHERE bot_username IS NULL OR bot_username = ''
+                """) as cursor:
+                    row = await cursor.fetchone()
+                    return row[0] if row else 0
+            elif bot_username:
+                async with db.execute("""
+                    SELECT COUNT(*) FROM bot_users WHERE LOWER(bot_username) = LOWER(?)
+                """, (bot_username,)) as cursor:
+                    row = await cursor.fetchone()
+                    return row[0] if row else 0
+            else:
+                async with db.execute("SELECT COUNT(*) FROM bot_users") as cursor:
+                    row = await cursor.fetchone()
+                    return row[0] if row else 0
+    
+    async def get_users_by_bot_paginated(self, bot_username: str, limit: int = 10, offset: int = 0):
+        """
+        Get users for a specific bot with pagination.
+        
+        Args:
+            bot_username: Bot username to filter by, or "_untracked_" for users without bot_username
+            limit: Number of users per page (default: 10)
+            offset: Offset for pagination (default: 0)
+        
+        Returns:
+            tuple: (total_count, users_list) where total_count is the total number of users
+                   and users_list is a list of user dictionaries for the current page
+        """
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            
+            if bot_username == "_untracked_":
+                # Get users without bot_username
+                async with db.execute("""
+                    SELECT * FROM bot_users 
+                    WHERE bot_username IS NULL OR bot_username = ''
+                    ORDER BY last_seen DESC
+                    LIMIT ? OFFSET ?
+                """, (limit, offset)) as cursor:
+                    rows = await cursor.fetchall()
+                    users = [dict(row) for row in rows]
+                
+                async with db.execute("""
+                    SELECT COUNT(*) FROM bot_users 
+                    WHERE bot_username IS NULL OR bot_username = ''
+                """) as cursor:
+                    row = await cursor.fetchone()
+                    total_count = row[0] if row else 0
+            else:
+                # Get users for specific bot
+                async with db.execute("""
+                    SELECT * FROM bot_users 
+                    WHERE LOWER(bot_username) = LOWER(?)
+                    ORDER BY last_seen DESC
+                    LIMIT ? OFFSET ?
+                """, (bot_username, limit, offset)) as cursor:
+                    rows = await cursor.fetchall()
+                    users = [dict(row) for row in rows]
+                
+                async with db.execute("""
+                    SELECT COUNT(*) FROM bot_users 
+                    WHERE LOWER(bot_username) = LOWER(?)
+                """, (bot_username,)) as cursor:
+                    row = await cursor.fetchone()
+                    total_count = row[0] if row else 0
+            
+            return total_count, users
+    
+    async def queue_custom_message(self, user_id: int, message_text: str):
+        """Queue a custom message for a user."""
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("""
+                INSERT INTO custom_message_queue (user_id, message_text, created_at)
+                VALUES (?, ?, ?)
+            """, (user_id, message_text, datetime.now()))
+            await db.commit()
+    
+    async def get_pending_custom_messages(self, limit: int = 100) -> List[Dict[str, Any]]:
+        """Get pending custom messages from queue."""
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute("""
+                SELECT * FROM custom_message_queue 
+                WHERE sent_at IS NULL 
+                ORDER BY created_at ASC 
+                LIMIT ?
+            """, (limit,)) as cursor:
+                rows = await cursor.fetchall()
+                return [dict(row) for row in rows]
+    
+    async def mark_custom_message_sent(self, message_id: int):
+        """Mark a custom message as sent."""
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("""
+                UPDATE custom_message_queue SET sent_at = ? WHERE id = ?
+            """, (datetime.now(), message_id))
+            await db.commit()
+    
+    async def count_pending_custom_messages(self) -> int:
+        """Count remaining unsent messages in the custom message queue."""
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute(
+                "SELECT COUNT(*) FROM custom_message_queue WHERE sent_at IS NULL"
+            ) as cursor:
+                row = await cursor.fetchone()
+                return row[0] if row else 0
+
+    async def count_pending_notifications(self) -> int:
+        """Count remaining unsent notifications in the notification queue."""
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute(
+                "SELECT COUNT(*) FROM notification_queue WHERE sent_at IS NULL"
+            ) as cursor:
+                row = await cursor.fetchone()
+                return row[0] if row else 0
+
+    async def count_pending_notifications_by_bot(self, top_n: int = 5) -> List[Dict[str, Any]]:
+        """
+        Count pending (unsent) notifications grouped by bot_username.
+
+        Joins notification_queue with bot_users to determine which bot each user
+        is assigned to.  Returns up to `top_n` bots ordered by count descending.
+
+        Returns:
+            List of dicts with keys 'bot_username' and 'pending'.
+        """
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute("""
+                SELECT bu.bot_username, COUNT(*) AS pending
+                FROM notification_queue nq
+                LEFT JOIN bot_users bu ON bu.user_id = nq.user_id
+                WHERE nq.sent_at IS NULL
+                GROUP BY bu.bot_username
+                ORDER BY pending DESC
+                LIMIT ?
+            """, (top_n,)) as cursor:
+                rows = await cursor.fetchall()
+        return [{"bot_username": row["bot_username"], "pending": row["pending"]} for row in rows]
+
+    async def count_pending_custom_messages_by_bot(self, top_n: int = 5) -> List[Dict[str, Any]]:
+        """
+        Count pending (unsent) custom messages grouped by bot_username.
+
+        Joins custom_message_queue with bot_users to determine which bot each user
+        is assigned to.  Returns up to `top_n` bots ordered by count descending.
+
+        Returns:
+            List of dicts with keys 'bot_username' and 'pending'.
+        """
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute("""
+                SELECT bu.bot_username, COUNT(*) AS pending
+                FROM custom_message_queue cmq
+                LEFT JOIN bot_users bu ON bu.user_id = cmq.user_id
+                WHERE cmq.sent_at IS NULL
+                GROUP BY bu.bot_username
+                ORDER BY pending DESC
+                LIMIT ?
+            """, (top_n,)) as cursor:
+                rows = await cursor.fetchall()
+        return [{"bot_username": row["bot_username"], "pending": row["pending"]} for row in rows]
+    
+    async def get_recent_custom_messages_count(self, user_id: int, minutes: int = 60) -> int:
+        """Count custom messages sent to user in the last N minutes."""
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute("""
+                SELECT COUNT(*) FROM custom_message_queue 
+                WHERE user_id = ? AND sent_at IS NOT NULL
+                AND datetime(sent_at) > datetime('now', '-' || ? || ' minutes')
+            """, (user_id, minutes)) as cursor:
+                row = await cursor.fetchone()
+                return row[0] if row else 0
+    
+    async def get_user_language(self, user_id: int) -> str:
+        """Get user's preferred language with caching."""
+        global _user_language_cache
+        
+        # Check cache first
+        async with _cache_lock:
+            if user_id in _user_language_cache:
+                lang, cached_at = _user_language_cache[user_id]
+                # Return cached value if not expired
+                if datetime.now() - cached_at < timedelta(seconds=CACHE_TTL_SECONDS):
+                    return lang
+        
+        # Cache miss or expired - query database
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute("""
+                SELECT language FROM bot_users WHERE user_id = ?
+            """, (user_id,)) as cursor:
+                row = await cursor.fetchone()
+                lang = row[0] if row else 'en'
+        
+        # Update cache
+        async with _cache_lock:
+            _user_language_cache[user_id] = (lang, datetime.now())
+        
+        return lang
+    
+    async def set_user_language(self, user_id: int, language: str):
+        """Set user's preferred language and invalidate cache."""
+        global _user_language_cache
+        
+        async with aiosqlite.connect(self.db_path) as db:
+            # Check if user exists
+            async with db.execute("SELECT user_id FROM bot_users WHERE user_id = ?", (user_id,)) as cursor:
+                exists = await cursor.fetchone()
+            
+            if exists:
+                # User exists, update only language and last_seen
+                await db.execute("""
+                    UPDATE bot_users SET language = ?, last_seen = ? WHERE user_id = ?
+                """, (language, datetime.now(), user_id))
+            else:
+                # New user, insert with all fields
+                await db.execute("""
+                    INSERT INTO bot_users (user_id, language, first_seen, last_seen)
+                    VALUES (?, ?, ?, ?)
+                """, (user_id, language, datetime.now(), datetime.now()))
+            
+            await db.commit()
+        
+        # Invalidate cache for this user
+        async with _cache_lock:
+            _user_language_cache[user_id] = (language, datetime.now())
+    
+    async def get_cached_translation(
+        self,
+        source_text: str,
+        source_lang: str,
+        target_lang: str
+    ) -> Optional[str]:
+        """
+        Get a cached translation from the database.
+        
+        Args:
+            source_text: Text to translate
+            source_lang: Source language code
+            target_lang: Target language code
+        
+        Returns:
+            Translated text if found in cache, None otherwise
+        """
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute("""
+                SELECT translated_text FROM translation_cache
+                WHERE source_text = ? AND source_lang = ? AND target_lang = ?
+            """, (source_text, source_lang, target_lang)) as cursor:
+                row = await cursor.fetchone()
+                
+                if row:
+                    # Update usage statistics
+                    await db.execute("""
+                        UPDATE translation_cache
+                        SET used_count = used_count + 1, last_used = ?
+                        WHERE source_text = ? AND source_lang = ? AND target_lang = ?
+                    """, (datetime.now(), source_text, source_lang, target_lang))
+                    await db.commit()
+                    
+                    return row[0]
+                
+                return None
+    
+    async def cache_translation(
+        self,
+        source_text: str,
+        source_lang: str,
+        target_lang: str,
+        translated_text: str
+    ):
+        """
+        Cache a translation in the database.
+        
+        Args:
+            source_text: Original text
+            source_lang: Source language code
+            target_lang: Target language code
+            translated_text: Translated text
+        """
+        async with aiosqlite.connect(self.db_path) as db:
+            try:
+                await db.execute("""
+                    INSERT INTO translation_cache (source_text, source_lang, target_lang, translated_text)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(source_text, source_lang, target_lang) 
+                    DO UPDATE SET 
+                        translated_text = excluded.translated_text,
+                        used_count = used_count + 1,
+                        last_used = ?
+                """, (source_text, source_lang, target_lang, translated_text, datetime.now()))
+                await db.commit()
+            except Exception as e:
+                logger.error(f"Error caching translation: {e}")
+    
+    async def cleanup_old_translations(self, days_old: int = 90):
+        """
+        Clean up old, unused translations from the cache.
+        
+        Args:
+            days_old: Remove translations older than this many days that haven't been used
+        """
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("""
+                DELETE FROM translation_cache
+                WHERE last_used < datetime('now', '-' || ? || ' days')
+                AND used_count = 1
+            """, (days_old,))
+            await db.commit()
+            logger.info(f"Cleaned up translations older than {days_old} days")
+    
+    async def get_order_contact(self) -> str:
+        """Get the order contact username from settings with caching."""
+        global _order_contact_cache
+        
+        # Check cache first
+        async with _cache_lock:
+            if _order_contact_cache is not None:
+                contact, cached_at = _order_contact_cache
+                # Return cached value if not expired
+                if datetime.now() - cached_at < timedelta(seconds=CACHE_TTL_SECONDS):
+                    return contact
+        
+        # Cache miss or expired - query database
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute("""
+                SELECT value FROM bot_settings WHERE key = 'order_contact'
+            """) as cursor:
+                row = await cursor.fetchone()
+                contact = row[0] if row else DEFAULT_ORDER_CONTACT
+        
+        # Update cache
+        async with _cache_lock:
+            _order_contact_cache = (contact, datetime.now())
+        
+        return contact
+    
+    async def set_order_contact(self, contact: str):
+        """Set the order contact username in settings and invalidate cache."""
+        global _order_contact_cache
+        
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("""
+                INSERT OR REPLACE INTO bot_settings (key, value, updated_at)
+                VALUES ('order_contact', ?, ?)
+            """, (contact, datetime.now()))
+            await db.commit()
+            logger.info(f"Order contact updated to: {contact}")
+        
+        # Invalidate cache
+        async with _cache_lock:
+            _order_contact_cache = (contact, datetime.now())
+
+    async def get_order_link(self) -> str:
+        """Get the order link URL from settings with caching."""
+        global _order_link_cache
+
+        # Check cache first
+        async with _cache_lock:
+            if _order_link_cache is not None:
+                link, cached_at = _order_link_cache
+                # Return cached value if not expired
+                if datetime.now() - cached_at < timedelta(seconds=CACHE_TTL_SECONDS):
+                    return link
+
+        # Cache miss or expired - query database
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute("""
+                SELECT value FROM bot_settings WHERE key = 'order_link'
+            """) as cursor:
+                row = await cursor.fetchone()
+                link = row[0] if row else DEFAULT_ORDER_LINK
+
+        # Update cache
+        async with _cache_lock:
+            _order_link_cache = (link, datetime.now())
+
+        return link
+
+    async def set_order_link(self, link: str):
+        """Set the order link URL in settings and invalidate cache."""
+        global _order_link_cache
+
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("""
+                INSERT OR REPLACE INTO bot_settings (key, value, updated_at)
+                VALUES ('order_link', ?, ?)
+            """, (link, datetime.now()))
+            await db.commit()
+            logger.info(f"Order link updated to: {link}")
+
+        # Invalidate cache
+        async with _cache_lock:
+            _order_link_cache = (link, datetime.now())
+
+    async def get_bot_file_id(
+        self,
+        source_chat_id: int,
+        source_message_id: int,
+        file_index: int,
+        bot_username: str
+    ) -> Optional[str]:
+        """Get cached bot-specific file ID from database."""
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute("""
+                SELECT file_id FROM bot_file_id_cache
+                WHERE source_chat_id = ? AND source_message_id = ? 
+                  AND file_index = ? AND bot_username = ?
+            """, (source_chat_id, source_message_id, file_index, bot_username.lower())) as cursor:
+                row = await cursor.fetchone()
+                if row:
+                    # Update usage stats
+                    await db.execute("""
+                        UPDATE bot_file_id_cache
+                        SET last_used = ?, use_count = use_count + 1
+                        WHERE source_chat_id = ? AND source_message_id = ? 
+                          AND file_index = ? AND bot_username = ?
+                    """, (datetime.now(), source_chat_id, source_message_id, file_index, bot_username.lower()))
+                    await db.commit()
+                    return row[0]
+                return None
+    
+    async def cache_bot_file_id(
+        self,
+        source_chat_id: int,
+        source_message_id: int,
+        file_index: int,
+        file_type: str,
+        bot_username: str,
+        file_id: str
+    ):
+        """Cache a bot-specific file ID in database."""
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("""
+                INSERT OR REPLACE INTO bot_file_id_cache 
+                (source_chat_id, source_message_id, file_index, file_type, bot_username, file_id, created_at, last_used, use_count)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
+            """, (source_chat_id, source_message_id, file_index, file_type, 
+                  self.normalize_bot_username(bot_username), file_id, datetime.now(), datetime.now()))
+            await db.commit()
+            logger.debug(f"Cached file ID for bot {bot_username}: msg={source_message_id}, idx={file_index}")
+    
+    async def clear_bot_file_id_cache(self):
+        """Clear all bot-specific file ID caches (for admin /clearcache command)."""
+        async with aiosqlite.connect(self.db_path) as db:
+            cursor = await db.execute("DELETE FROM bot_file_id_cache")
+            deleted = cursor.rowcount
+            await db.commit()
+            logger.info(f"Cleared {deleted} bot file ID cache entries")
+            return deleted
+
+    async def upsert_canonical_media(
+        self,
+        product_id: str,
+        media_type: str,
+        file_unique_id: str,
+        origin_chat_id: Optional[int] = None,
+        origin_message_id: Optional[int] = None,
+        original_file_id: Optional[str] = None,
+        mime_type: Optional[str] = None,
+        file_size: Optional[int] = None,
+    ) -> None:
+        """Create or refresh canonical media metadata without touching products."""
+        if not file_unique_id:
+            return
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("""
+                INSERT INTO canonical_media
+                (product_id, media_type, file_unique_id, origin_chat_id, origin_message_id,
+                 original_file_id, mime_type, file_size, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                ON CONFLICT(file_unique_id) DO UPDATE SET
+                    product_id = COALESCE(excluded.product_id, canonical_media.product_id),
+                    media_type = COALESCE(excluded.media_type, canonical_media.media_type),
+                    origin_chat_id = COALESCE(excluded.origin_chat_id, canonical_media.origin_chat_id),
+                    origin_message_id = COALESCE(excluded.origin_message_id, canonical_media.origin_message_id),
+                    original_file_id = COALESCE(excluded.original_file_id, canonical_media.original_file_id),
+                    mime_type = COALESCE(excluded.mime_type, canonical_media.mime_type),
+                    file_size = COALESCE(excluded.file_size, canonical_media.file_size),
+                    updated_at = CURRENT_TIMESTAMP
+            """, (str(product_id), media_type, file_unique_id, origin_chat_id, origin_message_id,
+                  original_file_id, mime_type, file_size))
+            await db.commit()
+            logger.info("[media_registry] canonical_media_upsert product_id=%s type=%s", product_id, media_type)
+
+    async def get_canonical_media_by_origin(
+        self,
+        origin_chat_id: int,
+        origin_message_id: int,
+        media_type: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            if media_type:
+                sql = """
+                    SELECT * FROM canonical_media
+                    WHERE origin_chat_id = ? AND origin_message_id = ? AND media_type = ?
+                    ORDER BY updated_at DESC LIMIT 1
+                """
+                params = (origin_chat_id, origin_message_id, media_type)
+            else:
+                sql = """
+                    SELECT * FROM canonical_media
+                    WHERE origin_chat_id = ? AND origin_message_id = ?
+                    ORDER BY updated_at DESC LIMIT 1
+                """
+                params = (origin_chat_id, origin_message_id)
+            async with db.execute(sql, params) as cursor:
+                row = await cursor.fetchone()
+                return dict(row) if row else None
+
+    async def get_bot_media_file_id(self, bot_identifier: str, file_unique_id: str) -> Optional[str]:
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute("""
+                SELECT resolved_file_id FROM bot_media_file_ids
+                WHERE bot_identifier = ? AND file_unique_id = ? AND is_valid = 1
+            """, (bot_identifier, file_unique_id)) as cursor:
+                row = await cursor.fetchone()
+                if not row:
+                    return None
+            await db.execute("""
+                UPDATE bot_media_file_ids
+                SET last_verified_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+                WHERE bot_identifier = ? AND file_unique_id = ?
+            """, (bot_identifier, file_unique_id))
+            await db.commit()
+            return row[0]
+
+    async def upsert_bot_media_file_id(self, bot_identifier: str, file_unique_id: str, resolved_file_id: str) -> None:
+        if not bot_identifier or not file_unique_id or not resolved_file_id:
+            return
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("""
+                INSERT INTO bot_media_file_ids
+                (bot_identifier, file_unique_id, resolved_file_id, last_verified_at, is_valid, created_at, updated_at)
+                VALUES (?, ?, ?, CURRENT_TIMESTAMP, 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                ON CONFLICT(bot_identifier, file_unique_id) DO UPDATE SET
+                    resolved_file_id = excluded.resolved_file_id,
+                    last_verified_at = CURRENT_TIMESTAMP,
+                    is_valid = 1,
+                    updated_at = CURRENT_TIMESTAMP
+            """, (bot_identifier, file_unique_id, resolved_file_id))
+            await db.commit()
+            logger.info("[media_registry] bot_media_mapping_upsert bot=%s", bot_identifier)
+
+    async def invalidate_bot_media_file_id(self, bot_identifier: str, file_unique_id: str) -> None:
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("""
+                UPDATE bot_media_file_ids
+                SET is_valid = 0, updated_at = CURRENT_TIMESTAMP
+                WHERE bot_identifier = ? AND file_unique_id = ?
+            """, (bot_identifier, file_unique_id))
+            await db.commit()
+            logger.info("[media_registry] bot_media_mapping_invalidated bot=%s", bot_identifier)
+
+    async def delete_bot_file_id_cache_entry(
+        self,
+        source_chat_id: int,
+        source_message_id: int,
+        file_index: int,
+        bot_username: str
+    ):
+        """Delete a specific bot file ID cache entry (used when cached ID is invalid)."""
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("""
+                DELETE FROM bot_file_id_cache
+                WHERE source_chat_id = ? AND source_message_id = ? 
+                  AND file_index = ? AND bot_username = ?
+            """, (source_chat_id, source_message_id, file_index, self.normalize_bot_username(bot_username)))
+            await db.commit()
+            logger.debug(f"Deleted invalid cache entry: bot={bot_username}, msg={source_message_id}, idx={file_index}")
+
+    async def clear_bot_file_id_cache_for_bot(self, bot_username: str) -> int:
+        """Clear all cached file IDs for a specific bot username."""
+        async with aiosqlite.connect(self.db_path) as db:
+            cursor = await db.execute(
+                "DELETE FROM bot_file_id_cache WHERE bot_username = ?",
+                (self.normalize_bot_username(bot_username),)
+            )
+            deleted = cursor.rowcount
+            await db.commit()
+            logger.info(f"Cleared {deleted} bot file ID cache entries for @{bot_username}")
+            return deleted
+
+    async def register_bot_instance(self, bot_username: str, bot_id: int, token_hash: str):
+        """Register or update a bot instance record."""
+        now = datetime.now()
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("""
+                INSERT INTO bot_instances (bot_username, bot_id, token_hash, first_seen, last_seen)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(bot_username) DO UPDATE SET
+                    bot_id = excluded.bot_id,
+                    token_hash = excluded.token_hash,
+                    last_seen = excluded.last_seen
+            """, (self.normalize_bot_username(bot_username), bot_id, token_hash, now, now))
+            await db.commit()
+            logger.debug(f"Registered bot instance: @{bot_username} (id={bot_id})")
+
+    async def has_bot_token_changed(self, bot_username: str, token_hash: str) -> bool:
+        """Check if the bot token has changed since last run. Returns True if changed."""
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute(
+                "SELECT token_hash FROM bot_instances WHERE bot_username = ?",
+                (self.normalize_bot_username(bot_username),)
+            ) as cursor:
+                row = await cursor.fetchone()
+                if row is None:
+                    # First time seeing this bot — not a change
+                    return False
+                return row[0] != token_hash
+
+    async def get_users_with_inactive_bots(self, active_bot_usernames: List[str]) -> List[Dict[str, Any]]:
+        """
+        Get all users associated with bots that are no longer in the active pool.
+        
+        Args:
+            active_bot_usernames: List of currently active bot usernames
+            
+        Returns:
+            List of user dictionaries with bot_username not in active list
+        """
+        if not active_bot_usernames:
+            # If no active bots, return all users with bot_username set
+            async with aiosqlite.connect(self.db_path) as db:
+                db.row_factory = aiosqlite.Row
+                async with db.execute("""
+                    SELECT * FROM bot_users 
+                    WHERE bot_username IS NOT NULL AND bot_username != ''
+                    ORDER BY last_seen DESC
+                """) as cursor:
+                    rows = await cursor.fetchall()
+                    return [dict(row) for row in rows]
+        
+        # Normalize active bot usernames for comparison
+        normalized_active = [self.normalize_bot_username(name) for name in active_bot_usernames]
+        
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            # Build a query that excludes active bots
+            placeholders = ','.join('?' * len(normalized_active))
+            query = f"""
+                SELECT * FROM bot_users 
+                WHERE bot_username IS NOT NULL 
+                AND bot_username != ''
+                AND LOWER(bot_username) NOT IN ({placeholders})
+                ORDER BY last_seen DESC
+            """
+            async with db.execute(query, normalized_active) as cursor:
+                rows = await cursor.fetchall()
+                users = [dict(row) for row in rows]
+                
+            logger.info(f"Found {len(users)} users associated with inactive bots")
+            return users
+    
+    async def get_products_with_inactive_bots(self, active_bot_usernames: List[str]) -> List[Dict[str, Any]]:
+        """
+        Get all products associated with bots that are no longer in the active pool.
+        
+        Args:
+            active_bot_usernames: List of currently active bot usernames
+            
+        Returns:
+            List of product dictionaries with bot_username not in active list
+        """
+        if not active_bot_usernames:
+            # If no active bots, return all products with bot_username set
+            async with aiosqlite.connect(self.db_path) as db:
+                db.row_factory = aiosqlite.Row
+                async with db.execute("""
+                    SELECT * FROM products 
+                    WHERE bot_username IS NOT NULL AND bot_username != ''
+                    ORDER BY created_at DESC
+                """) as cursor:
+                    rows = await cursor.fetchall()
+                    return [dict(row) for row in rows]
+        
+        # Normalize active bot usernames for comparison
+        normalized_active = [self.normalize_bot_username(name) for name in active_bot_usernames]
+        
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            # Build a query that excludes active bots
+            placeholders = ','.join('?' * len(normalized_active))
+            query = f"""
+                SELECT * FROM products 
+                WHERE bot_username IS NOT NULL 
+                AND bot_username != ''
+                AND LOWER(bot_username) NOT IN ({placeholders})
+                ORDER BY created_at DESC
+            """
+            async with db.execute(query, normalized_active) as cursor:
+                rows = await cursor.fetchall()
+                products = [dict(row) for row in rows]
+                
+            logger.info(f"Found {len(products)} products associated with inactive bots")
+            return products
+    
+    async def prune_inactive_bot_users(self, active_bot_usernames: List[str], dry_run: bool = True) -> Dict[str, int]:
+        """
+        Prune users and products associated with inactive/deleted bots.
+        
+        Args:
+            active_bot_usernames: List of currently active bot usernames
+            dry_run: If True, only report what would be deleted without actually deleting
+            
+        Returns:
+            Dictionary with counts of users, products, notifications, and messages that were (or would be) deleted
+        """
+        stats = {
+            'users': 0,
+            'products': 0,
+            'notifications': 0,
+            'custom_messages': 0
+        }
+        
+        # Get users with inactive bots
+        inactive_users = await self.get_users_with_inactive_bots(active_bot_usernames)
+        
+        if not inactive_users:
+            logger.info("No users with inactive bots found")
+            return stats
+        
+        user_ids = [user['user_id'] for user in inactive_users]
+        inactive_bot_usernames = set(user.get('bot_username') for user in inactive_users if user.get('bot_username'))
+        
+        logger.info(f"{'[DRY RUN] ' if dry_run else ''}Found {len(user_ids)} users from {len(inactive_bot_usernames)} inactive bots: {', '.join(sorted(inactive_bot_usernames))}")
+        
+        if dry_run:
+            # Count what would be deleted
+            async with aiosqlite.connect(self.db_path) as db:
+                # Count notifications
+                placeholders = ','.join('?' * len(user_ids))
+                async with db.execute(f"SELECT COUNT(*) FROM notification_queue WHERE user_id IN ({placeholders})", user_ids) as cursor:
+                    row = await cursor.fetchone()
+                    stats['notifications'] = row[0] if row else 0
+                
+                # Count custom messages
+                async with db.execute(f"SELECT COUNT(*) FROM custom_message_queue WHERE user_id IN ({placeholders})", user_ids) as cursor:
+                    row = await cursor.fetchone()
+                    stats['custom_messages'] = row[0] if row else 0
+            
+            # Count products
+            inactive_products = await self.get_products_with_inactive_bots(active_bot_usernames)
+            stats['products'] = len(inactive_products)
+            stats['users'] = len(user_ids)
+            
+            logger.info(f"[DRY RUN] Would delete: {stats['users']} users, {stats['products']} products, "
+                       f"{stats['notifications']} notifications, {stats['custom_messages']} custom messages")
+        else:
+            # Actually delete
+            async with aiosqlite.connect(self.db_path) as db:
+                # Delete notifications for these users
+                placeholders = ','.join('?' * len(user_ids))
+                cursor = await db.execute(f"DELETE FROM notification_queue WHERE user_id IN ({placeholders})", user_ids)
+                stats['notifications'] = cursor.rowcount
+                
+                # Delete custom messages for these users
+                cursor = await db.execute(f"DELETE FROM custom_message_queue WHERE user_id IN ({placeholders})", user_ids)
+                stats['custom_messages'] = cursor.rowcount
+                
+                # Delete users from inactive bots
+                for bot_username in inactive_bot_usernames:
+                    cursor = await db.execute("DELETE FROM bot_users WHERE LOWER(bot_username) = LOWER(?)", (bot_username,))
+                    stats['users'] += cursor.rowcount
+                
+                # Delete products from inactive bots
+                normalized_active = [self.normalize_bot_username(name) for name in active_bot_usernames]
+                if normalized_active:
+                    placeholders = ','.join('?' * len(normalized_active))
+                    cursor = await db.execute(f"""
+                        DELETE FROM products 
+                        WHERE bot_username IS NOT NULL 
+                        AND bot_username != ''
+                        AND LOWER(bot_username) NOT IN ({placeholders})
+                    """, normalized_active)
+                    stats['products'] = cursor.rowcount
+                else:
+                    cursor = await db.execute("""
+                        DELETE FROM products 
+                        WHERE bot_username IS NOT NULL AND bot_username != ''
+                    """)
+                    stats['products'] = cursor.rowcount
+                
+                await db.commit()
+                
+            logger.info(f"Pruned: {stats['users']} users, {stats['products']} products, "
+                       f"{stats['notifications']} notifications, {stats['custom_messages']} custom messages "
+                       f"from inactive bots: {', '.join(sorted(inactive_bot_usernames))}")
+        
+        return stats
+
+    # ------------------------------------------------------------------
+    # Inline analytics
+    # ------------------------------------------------------------------
+
+    async def log_inline_query(
+        self,
+        user_id: int,
+        query: str,
+        bot_username: str,
+        latency_ms: Optional[int] = None,
+        results_count: Optional[int] = None,
+        is_empty_query: bool = False,
+    ) -> None:
+        """Log an inline query event for analytics."""
+        query_length = len(query) if query else 0
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute(
+                """
+                INSERT INTO inline_queries
+                (user_id, query, bot_username, latency_ms, results_count, is_empty_query, query_length)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (user_id, query, bot_username, latency_ms, results_count, int(is_empty_query), query_length),
+            )
+            await db.commit()
+
+    async def log_chosen_inline_result(
+        self,
+        user_id: int,
+        result_id: str,
+        query: str,
+        bot_username: str,
+    ) -> None:
+        """Log a chosen inline result event for analytics."""
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute(
+                """
+                INSERT INTO inline_chosen_results (user_id, result_id, query, bot_username)
+                VALUES (?, ?, ?, ?)
+                """,
+                (user_id, result_id, query, bot_username),
+            )
+            await db.commit()
+
+    # ------------------------------------------------------------------
+    # Broadcast chat CRUD methods
+    # ------------------------------------------------------------------
+
+    async def upsert_broadcast_chat(
+        self,
+        bot_username: str,
+        chat_id: int,
+        chat_type: str,
+        title: Optional[str] = None,
+        added_by_user_id: Optional[int] = None,
+    ) -> None:
+        """
+        Insert or update a broadcast destination chat entry.
+
+        When the chat already exists the title and updated_at fields are refreshed
+        but enabled is left unchanged so that an admin-configured preference is not
+        accidentally reset when the bot re-encounters the same chat.
+        """
+        bot_username = self.normalize_bot_username(bot_username)
+        now = datetime.now()
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute(
+                """
+                INSERT INTO broadcast_chats
+                    (bot_username, chat_id, chat_type, title, enabled, added_at, updated_at, added_by_user_id)
+                VALUES (?, ?, ?, ?, 0, ?, ?, ?)
+                ON CONFLICT(bot_username, chat_id) DO UPDATE SET
+                    chat_type       = excluded.chat_type,
+                    title           = COALESCE(excluded.title, broadcast_chats.title),
+                    updated_at      = excluded.updated_at,
+                    added_by_user_id = COALESCE(broadcast_chats.added_by_user_id, excluded.added_by_user_id)
+                """,
+                (bot_username, chat_id, chat_type, title, now, now, added_by_user_id),
+            )
+            await db.commit()
+        logger.debug(
+            f"upsert_broadcast_chat: bot=@{bot_username} chat_id={chat_id} type={chat_type}"
+        )
+
+    async def delete_broadcast_chat(self, bot_username: str, chat_id: int) -> int:
+        """Remove a broadcast destination permanently. Returns number of rows deleted."""
+        bot_username = self.normalize_bot_username(bot_username)
+        async with aiosqlite.connect(self.db_path) as db:
+            cursor = await db.execute(
+                "DELETE FROM broadcast_chats WHERE bot_username = ? AND chat_id = ?",
+                (bot_username, chat_id),
+            )
+            await db.commit()
+            deleted = cursor.rowcount
+        logger.debug(
+            f"delete_broadcast_chat: bot=@{bot_username} chat_id={chat_id} deleted={deleted}"
+        )
+        return deleted
+
+    async def set_broadcast_chat_enabled(
+        self, bot_username: str, chat_id: int, enabled: bool
+    ) -> bool:
+        """
+        Enable or disable broadcasting for a specific chat.
+
+        Returns True if the row was found and updated, False if the chat is not
+        registered as a broadcast destination for this bot.
+        """
+        bot_username = self.normalize_bot_username(bot_username)
+        now = datetime.now()
+        async with aiosqlite.connect(self.db_path) as db:
+            cursor = await db.execute(
+                """
+                UPDATE broadcast_chats
+                SET enabled = ?, updated_at = ?
+                WHERE bot_username = ? AND chat_id = ?
+                """,
+                (1 if enabled else 0, now, bot_username, chat_id),
+            )
+            await db.commit()
+            updated = cursor.rowcount > 0
+        logger.debug(
+            f"set_broadcast_chat_enabled: bot=@{bot_username} chat_id={chat_id} enabled={enabled} updated={updated}"
+        )
+        return updated
+
+    async def get_broadcast_chats(self, bot_username: str) -> List[Dict[str, Any]]:
+        """Return all broadcast destinations for a bot (both enabled and disabled)."""
+        bot_username = self.normalize_bot_username(bot_username)
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                """
+                SELECT id, bot_username, chat_id, chat_type, title, enabled,
+                       added_at, updated_at, added_by_user_id
+                FROM broadcast_chats
+                WHERE bot_username = ?
+                ORDER BY added_at ASC
+                """,
+                (bot_username,),
+            ) as cursor:
+                rows = await cursor.fetchall()
+                return [dict(row) for row in rows]
+
+    async def get_enabled_broadcast_chats(self, bot_username: str) -> List[Dict[str, Any]]:
+        """Return only enabled broadcast destinations for a bot."""
+        bot_username = self.normalize_bot_username(bot_username)
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                """
+                SELECT id, bot_username, chat_id, chat_type, title, enabled,
+                       added_at, updated_at, added_by_user_id
+                FROM broadcast_chats
+                WHERE bot_username = ? AND enabled = 1
+                ORDER BY added_at ASC
+                """,
+                (bot_username,),
+            ) as cursor:
+                rows = await cursor.fetchall()
+                return [dict(row) for row in rows]
+
+    # ------------------------------------------------------------------
+
+    async def run_maintenance(self) -> None:
+        """
+        Run optional periodic database maintenance (VACUUM + WAL checkpoint).
+
+        This method is intended for use by a scheduled background job — e.g. a
+        nightly cron or a long-running asyncio task that fires once per day.
+        It must NOT be called automatically on every delete or insert, as VACUUM
+        is an exclusive operation that blocks all readers and writers for its
+        duration.
+
+        Safe to skip entirely if free-page reuse via WAL mode is sufficient.
+        """
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            await db.execute("VACUUM")
+            logger.info("Database maintenance complete (WAL checkpoint + VACUUM)")
+
+
+async def clear_database_caches():
+    """Clear all in-memory database caches. Useful for testing or after bulk updates."""
+    global _user_language_cache, _order_contact_cache, _order_link_cache
+
+    async with _cache_lock:
+        _user_language_cache.clear()
+        _order_contact_cache = None
+        _order_link_cache = None
+
+    logger.info("Database caches cleared")
+
+
+
+    

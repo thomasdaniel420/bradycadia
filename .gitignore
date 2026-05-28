@@ -1,0 +1,56 @@
+# Database files
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
+# Python cache
+*.pyc
+*.pyo
+*.pyd
+__pycache__/
+.Python
+*.so
+*.egg
+*.egg-info/
+dist/
+build/
+*.whl
+
+# Virtual environments
+.env
+.venv
+venv/
+env/
+ENV/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+logs/
+
+# Temporary files
+tmp/
+temp/
+*.tmp
+temp_*
+
+# Test coverage
+.coverage
+htmlcov/
+.pytest_cache/
+.tox/
+
+# Live bot-token mapping — contains secrets; never commit the real file.
+# Copy configs/bots.example.json → configs/bots.json and fill in real values.
+configs/bots.json
